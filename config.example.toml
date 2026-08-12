@@ -1,0 +1,28 @@
+[pipeline]
+database_path = "data/taxlink-nfse.sqlite3"
+log_path = "logs/taxlink-nfse.log"
+# Use aspas simples para caminhos Windows, evitando escapar cada barra invertida.
+xml_directory = 'C:\SAAM\XML\XML NFSE'
+scan_interval_seconds = 60
+recursive = true
+
+[mysql]
+enabled = false
+host = "127.0.0.1"
+port = 3306
+database = "work7078_cont_app"
+username = "taxlink"
+password_env = "TAXLINK_MYSQL_PASSWORD"
+table = "nf_importada"
+connect_timeout_seconds = 15
+batch_size = 100
+
+# O CNPJ do tomador define o system_unit_id de cada XML. Para eventos sem CNPJ,
+# use uma subpasta com o CNPJ, code ou system_unit_id da unidade. O formato
+# esperado no SAAM e: CNPJ DA UNIDADE\Ano\Mes\arquivo.xml.
+[[units]]
+code = "hugol"
+system_unit_id = 2
+tax_id = "05.029.600/0003-68"
+name = "HUGOL"
+enabled = true

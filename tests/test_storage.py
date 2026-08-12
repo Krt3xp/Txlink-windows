@@ -1,0 +1,97 @@
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+
+from taxlink_nfse.parser import NfseXmlParser
+from taxlink_nfse.storage import SqliteRepository
+from tests.helpers import CANCELLATION_XML, NFSE_XML, write_config
+
+
+class StorageTests(unittest.TestCase):
+    def test_initialization_adds_mysql_timestamp_to_existing_database(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "legacy.sqlite3"
+            with closing(sqlite3.connect(database_path)) as connection:
+                connection.execute(
+                    """
+                    CREATE TABLE taxlink_nfse (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        system_unit_id INTEGER NOT NULL,
+                        chave_acesso TEXT NOT NULL,
+                        situacao TEXT NOT NULL DEFAULT 'NORMAL',
+                        emissao TEXT,
+                        nsu INTEGER,
+                        enviado_mysql INTEGER NOT NULL DEFAULT 1,
+                        atualizado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+
+            repository = SqliteRepository(database_path)
+            repository.initialize()
+
+            with closing(sqlite3.connect(database_path)) as connection:
+                columns = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(taxlink_nfse)")
+                }
+            self.assertIn("mysql_enviado_em", columns)
+
+    def test_schema_and_upsert_are_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = write_config(Path(temp_dir))
+            repository = SqliteRepository(config.pipeline.database_path)
+            repository.initialize()
+            document = NfseXmlParser().parse(NFSE_XML)
+
+            self.assertEqual(repository.upsert_document(7, document), "inserted")
+            self.assertEqual(repository.upsert_document(7, document), "unchanged")
+            self.assertEqual(repository.status()["total"], 1)
+            self.assertEqual(repository.status()["pendentes"], 1)
+            self.assertIsNone(repository.status()["ultimo_envio_mysql"])
+
+            row_id = repository.pending_mysql()[0]["id"]
+            repository.mark_mysql_sent([row_id])
+            self.assertIsNotNone(repository.status()["ultimo_envio_mysql"])
+            changed = replace(document, fornecedor="Fornecedor Atualizado")
+            self.assertEqual(repository.upsert_document(7, changed), "updated")
+            self.assertEqual(repository.status()["pendentes"], 1)
+
+            with closing(sqlite3.connect(config.pipeline.database_path)) as connection:
+                columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(taxlink_nfse)")
+                }
+                xml = connection.execute(
+                    "SELECT arquivo_xml FROM taxlink_nfse"
+                ).fetchone()[0]
+            self.assertIn("enviado_mysql", columns)
+            self.assertIn("mysql_enviado_em", columns)
+            self.assertIn("nota_fiscal_id", columns)
+            self.assertEqual(xml, NFSE_XML)
+
+    def test_event_updates_existing_note_and_reopens_delivery(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = write_config(Path(temp_dir))
+            repository = SqliteRepository(config.pipeline.database_path)
+            repository.initialize()
+            invoice = NfseXmlParser().parse(NFSE_XML)
+            event = NfseXmlParser().parse(CANCELLATION_XML)
+            repository.upsert_document(7, invoice)
+            repository.mark_mysql_sent([repository.pending_mysql()[0]["id"]])
+
+            self.assertEqual(repository.upsert_document(7, event), "updated")
+
+            pending = repository.pending_mysql()
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["codigo_evento"], "101101")
+            self.assertEqual(pending[0]["situacao"], "CANCELADA")
+            self.assertEqual(pending[0]["arquivo_xml"], NFSE_XML)
+
+
+if __name__ == "__main__":
+    unittest.main()
