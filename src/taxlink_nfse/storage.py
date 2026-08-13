@@ -1,3 +1,10 @@
+"""Persistência e migração automática da tabela consolidada no SQLite.
+
+O SQLite é a fila durável do TxLink. Cada chave/unidade ocupa uma única linha;
+``enviado_mysql`` informa se o estado atual dessa linha já foi confirmado no
+MySQL. O banco fica local na máquina Windows, separado dos XMLs do SAAM.
+"""
+
 from __future__ import annotations
 
 import json
@@ -12,22 +19,26 @@ from taxlink_nfse.parser import ParsedXmlDocument
 
 
 def utc_timestamp() -> str:
+    """Gera horário UTC comparável e independente do fuso da máquina."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 class SqliteRepository:
-    """Persistencia da tabela consolidada ``taxlink_nfse``."""
+    """Oferece operações transacionais sobre a tabela ``taxlink_nfse``."""
 
     def __init__(self, database_path: Path):
+        """Associa o repositório a um arquivo SQLite específico."""
         self.database_path = database_path
 
     def initialize(self) -> None:
+        """Cria a pasta, a tabela, índices e migrações compatíveis."""
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         with self.transaction(immediate=True) as connection:
             self._create_schema(connection)
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
+        """Abre uma conexão somente pelo período do bloco ``with``."""
         connection = self._connect()
         try:
             yield connection
@@ -36,6 +47,7 @@ class SqliteRepository:
 
     @contextmanager
     def transaction(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        """Executa COMMIT no sucesso e ROLLBACK automático em qualquer falha."""
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
@@ -48,6 +60,7 @@ class SqliteRepository:
             connection.close()
 
     def _connect(self) -> sqlite3.Connection:
+        """Configura conexão com espera de lock e journal WAL."""
         connection = sqlite3.connect(self.database_path, timeout=30)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout = 30000")
@@ -56,8 +69,9 @@ class SqliteRepository:
 
     @staticmethod
     def _create_schema(connection: sqlite3.Connection) -> None:
-        # SQLite has no UNSIGNED, VARCHAR length enforcement or ON UPDATE clause.
-        # INTEGER/TEXT/BLOB/NUMERIC below are the equivalent storage classes.
+        """Cria a estrutura e aplica migrações leves em bancos existentes."""
+        # SQLite não possui UNSIGNED, limite real de VARCHAR ou ON UPDATE. Os
+        # tipos abaixo são os equivalentes práticos para armazenamento local.
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS taxlink_nfse (
@@ -94,6 +108,8 @@ class SqliteRepository:
             str(row[1])
             for row in connection.execute("PRAGMA table_info(taxlink_nfse)")
         }
+        # A coluna foi introduzida na versão Windows para alimentar o monitor.
+        # Bancos copiados de versões anteriores são migrados automaticamente.
         if "mysql_enviado_em" not in columns:
             connection.execute(
                 "ALTER TABLE taxlink_nfse ADD COLUMN mysql_enviado_em TEXT DEFAULT NULL"
@@ -116,6 +132,7 @@ class SqliteRepository:
     def upsert_document(
         self, system_unit_id: int, document: ParsedXmlDocument
     ) -> str:
+        """Direciona uma nota ou evento à regra de consolidação correspondente."""
         if system_unit_id <= 0:
             raise ValueError("system_unit_id deve ser maior que zero.")
         if document.is_event:
@@ -125,6 +142,7 @@ class SqliteRepository:
     def _upsert_invoice(
         self, system_unit_id: int, document: ParsedXmlDocument
     ) -> str:
+        """Insere nota nova ou atualiza somente quando seu conteúdo mudou."""
         now = utc_timestamp()
         with self.transaction(immediate=True) as connection:
             current = connection.execute(
@@ -132,6 +150,7 @@ class SqliteRepository:
                 (document.chave_acesso, system_unit_id),
             ).fetchone()
             if current is None:
+                # Toda nota nova nasce pendente para o primeiro envio ao MySQL.
                 connection.execute(
                     """
                     INSERT INTO taxlink_nfse (
@@ -146,6 +165,8 @@ class SqliteRepository:
 
             event_code = document.codigo_evento or str(current["codigo_evento"] or "")
             situation = document.situacao or "NORMAL"
+            # Reler o XML original após um cancelamento não pode apagar o evento
+            # já consolidado. Uma situação não normal tem precedência.
             if str(current["situacao"] or "NORMAL") not in {"", "NORMAL"} and situation == "NORMAL":
                 situation = str(current["situacao"])
             values = {
@@ -159,6 +180,7 @@ class SqliteRepository:
                 "nsu": document.nsu if document.nsu is not None else current["nsu"],
                 "situacao": situation,
             }
+            # Evita reenvio em cada varredura dos mesmos arquivos do SAAM.
             if self._same_document(current, values):
                 return "unchanged"
             connection.execute(
@@ -176,6 +198,7 @@ class SqliteRepository:
     def _apply_event(
         self, system_unit_id: int, document: ParsedXmlDocument
     ) -> str:
+        """Aplica um evento à mesma linha da nota e reabre sua sincronização."""
         now = utc_timestamp()
         with self.transaction(immediate=True) as connection:
             current = connection.execute(
@@ -183,6 +206,8 @@ class SqliteRepository:
                 (document.chave_acesso, system_unit_id),
             ).fetchone()
             if current is None:
+                # Um evento pode chegar antes da nota. Criamos uma linha parcial
+                # que será completada quando o XML principal for encontrado.
                 connection.execute(
                     """
                     INSERT INTO taxlink_nfse (
@@ -207,6 +232,8 @@ class SqliteRepository:
 
             code = document.codigo_evento or str(current["codigo_evento"] or "")
             nsu = document.nsu if document.nsu is not None else current["nsu"]
+            # Quando a nota já existe, preservamos seu XML fiscal no BLOB. O
+            # evento atualiza código/situação sem substituir o documento base.
             xml = current["arquivo_xml"] or document.arquivo_xml
             values = {
                 "codigo_evento": code or None,
@@ -234,6 +261,7 @@ class SqliteRepository:
         imported_at: str,
         updated_at: str,
     ) -> tuple[Any, ...]:
+        """Mantém centralizada a ordem dos valores usados pelo INSERT SQLite."""
         return (
             system_unit_id,
             document.fornecedor or None,
@@ -251,10 +279,12 @@ class SqliteRepository:
         )
 
     def _same_document(self, current: sqlite3.Row, values: dict[str, Any]) -> bool:
+        """Compara somente os campos de negócio que podem reabrir o envio."""
         return all(self._equal(current[key], value) for key, value in values.items())
 
     @staticmethod
     def _equal(left: Any, right: Any) -> bool:
+        """Compara BLOBs e números apesar das representações do SQLite."""
         if isinstance(left, memoryview):
             left = left.tobytes()
         if isinstance(right, memoryview):
@@ -269,6 +299,7 @@ class SqliteRepository:
         return left == right
 
     def pending_mysql(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Retorna em ordem estável o próximo lote ainda não confirmado."""
         with self.connection() as connection:
             rows = connection.execute(
                 """
@@ -283,6 +314,7 @@ class SqliteRepository:
             return [dict(row) for row in rows]
 
     def mark_mysql_sent(self, ids: Iterable[int]) -> int:
+        """Confirma localmente IDs enviados após o COMMIT do MySQL."""
         unique_ids = sorted({int(item) for item in ids})
         if not unique_ids:
             return 0
@@ -300,6 +332,7 @@ class SqliteRepository:
             return cursor.rowcount
 
     def status(self) -> dict[str, Any]:
+        """Calcula os indicadores usados pelo comando status e pelo monitor."""
         with self.connection() as connection:
             row = connection.execute(
                 """
@@ -325,8 +358,10 @@ class SqliteRepository:
             }
 
     def integrity_check(self) -> str:
+        """Executa a verificação nativa de integridade do SQLite."""
         with self.connection() as connection:
             return str(connection.execute("PRAGMA integrity_check").fetchone()[0])
 
     def dump_status_json(self) -> str:
+        """Serializa os indicadores para consumo humano e pelo PowerShell."""
         return json.dumps(self.status(), ensure_ascii=False, indent=2)

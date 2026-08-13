@@ -1,5 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+# Receita do PyInstaller. A mesma análise Python alimenta dois executáveis para
+# evitar divergência de código entre administração manual e execução agendada.
+
 import os
 
 project_root = os.path.dirname(SPECPATH)
@@ -31,6 +34,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
+    # Versão administrativa: mantém console para exibir status e diagnósticos.
     console=True,
 )
 
@@ -45,5 +49,6 @@ service_exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
+    # Versão usada pela tarefa agendada: não abre uma janela no desktop.
     console=False,
 )

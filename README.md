@@ -25,6 +25,40 @@ A duplicidade é controlada no SQLite pela combinação
 `(chave_acesso, system_unit_id)` e no MySQL pela chave única de
 `nf_chave_acesso`. Os XMLs de origem nunca são movidos ou excluídos.
 
+## Mapa técnico do código
+
+| Arquivo | Responsabilidade |
+| --- | --- |
+| `cli.py` | Recebe comandos e coordena cada ciclo da aplicação. |
+| `config.py` | Carrega e valida `config.toml`, unidades e conexão MySQL. |
+| `parser.py` | Interpreta XMLs de NFS-e e eventos sem depender do namespace. |
+| `directory_importer.py` | Varre `CNPJ\Ano\Mês` e determina a unidade. |
+| `storage.py` | Migra o SQLite, consolida notas e mantém a fila de envio. |
+| `mysql_delivery.py` | Envia por UPSERT e confirma somente após o COMMIT. |
+| `instance_lock.py` | Impede duas instâncias usando o mesmo SQLite. |
+| `logging_setup.py` | Grava logs rotativos do processo. |
+| `scripts/monitor.ps1` | Exibe indicadores sem alterar dados. |
+| `scripts/install-task.ps1` | Instala a execução contínua no Windows. |
+
+### Estado da sincronização
+
+`enviado_mysql` representa somente se o estado atual da nota foi confirmado no
+MySQL:
+
+```text
+0 = nota nova ou alterada aguardando sincronização
+1 = estado atual confirmado no MySQL
+```
+
+Quando chega um evento, a mesma linha recebe `codigo_evento`, tem sua `situacao`
+atualizada e volta para `enviado_mysql = 0`. O envio continua usando
+`INSERT ... ON DUPLICATE KEY UPDATE`: se a chave já existir, o próprio MySQL
+executa a atualização. Isso mantém o fluxo idempotente e seguro para repetição.
+
+`mysql_enviado_em` é um campo operacional do SQLite utilizado pelo monitor para
+mostrar o horário do último COMMIT confirmado. Ele não é enviado à tabela
+`nf_importada`.
+
 ## Requisitos
 
 - Windows;

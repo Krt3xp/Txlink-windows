@@ -1,3 +1,5 @@
+"""Varredura do diretório SAAM e importação dos arquivos XML para o SQLite."""
+
 from __future__ import annotations
 
 import logging
@@ -11,6 +13,7 @@ from taxlink_nfse.storage import SqliteRepository
 
 @dataclass(slots=True)
 class ImportResult:
+    """Contadores de uma varredura, exibidos no terminal e gravados no log."""
     directory: str
     directory_available: bool = True
     scanned: int = 0
@@ -22,6 +25,7 @@ class ImportResult:
     errors: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, object]:
+        """Retorna uma estrutura serializável como JSON."""
         return {
             "directory": self.directory,
             "directory_available": self.directory_available,
@@ -36,6 +40,7 @@ class ImportResult:
 
 
 class XmlDirectoryImporter:
+    """Processa todos os XMLs e associa cada documento à unidade correta."""
     def __init__(
         self,
         config: PipelineConfig,
@@ -43,6 +48,7 @@ class XmlDirectoryImporter:
         repository: SqliteRepository,
         parser: NfseXmlParser | None = None,
     ):
+        """Recebe dependências prontas para facilitar testes sem acesso externo."""
         self.config = config
         self.units = tuple(unit for unit in units if unit.enabled)
         self.repository = repository
@@ -50,6 +56,11 @@ class XmlDirectoryImporter:
         self.logger = logging.getLogger(__name__)
 
     def import_all(self) -> ImportResult:
+        """Varre a árvore configurada e consolida cada XML no SQLite.
+
+        O processamento é idempotente: reler um XML igual produz ``unchanged``
+        e não reabre uma pendência de envio ao MySQL.
+        """
         directory = self.config.xml_directory
         result = ImportResult(directory=str(directory))
         if not directory.is_dir():
@@ -57,6 +68,8 @@ class XmlDirectoryImporter:
             self.logger.warning("Diretorio de XML ainda nao esta disponivel: %s", directory)
             return result
 
+        # rglob permite a estrutura SAAM CNPJ\Ano\Mês sem fixar nomes de ano ou
+        # mês no código. A extensão é comparada sem diferenciar maiúsculas.
         candidates = directory.rglob("*") if self.config.recursive else directory.iterdir()
         paths = sorted(
             path
@@ -85,13 +98,15 @@ class XmlDirectoryImporter:
         return result
 
     def _resolve_unit(self, taker_tax_id: str, path: Path) -> UnitConfig:
+        """Determina o ``system_unit_id`` pelo XML ou pelas pastas do SAAM."""
+        # O CNPJ do tomador presente no XML é a fonte de maior confiança.
         if taker_tax_id:
             matches = [unit for unit in self.units if unit.tax_id == taker_tax_id]
             if len(matches) == 1:
                 return matches[0]
 
-        # Event XMLs commonly omit the taker. Subdirectories named after the
-        # unit code or system_unit_id are therefore supported for multiple units.
+        # Eventos frequentemente não informam o tomador. Nesses casos aceitamos
+        # CNPJ (com ou sem pontuação), code ou system_unit_id em uma subpasta.
         path_parts = {part.lower() for part in path.parts}
         path_tax_ids = {normalize_tax_id(part) for part in path.parts}
         path_matches = [

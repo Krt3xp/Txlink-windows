@@ -1,3 +1,5 @@
+"""Testes da varredura recursiva e identificação de unidades."""
+
 from __future__ import annotations
 
 import tempfile
@@ -11,7 +13,10 @@ from tests.helpers import CANCELLATION_XML, NFSE_XML, write_config
 
 
 class DirectoryImporterTests(unittest.TestCase):
+    """Valida notas, eventos, idempotência e indisponibilidade da pasta."""
+
     def test_scans_xmls_and_updates_note_with_event(self) -> None:
+        """Nota seguida de evento deve resultar em uma linha cancelada."""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = write_config(root)
@@ -35,6 +40,7 @@ class DirectoryImporterTests(unittest.TestCase):
             self.assertEqual(repository.pending_mysql()[0]["situacao"], "CANCELADA")
 
     def test_missing_directory_is_non_fatal(self) -> None:
+        """Pasta ausente gera aviso/contador, mas não derruba o serviço."""
         with tempfile.TemporaryDirectory() as temp_dir:
             config = write_config(Path(temp_dir))
             repository = SqliteRepository(config.pipeline.database_path)
@@ -48,6 +54,7 @@ class DirectoryImporterTests(unittest.TestCase):
             self.assertEqual(result.failed, 0)
 
     def test_resolves_event_unit_from_cnpj_year_month_path(self) -> None:
+        """Evento sem tomador usa o CNPJ da hierarquia CNPJ/Ano/Mês."""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = write_config(root)

@@ -1,3 +1,5 @@
+# Instala o processo contínuo do TxLink no Agendador de Tarefas do Windows.
+# O script não cria config.toml nem grava a senha MySQL.
 param(
     # Mantem o nome antigo para que -Force substitua a tarefa ja instalada.
     [string]$TaskName = "TaxLink NFS-e Collector",
@@ -17,11 +19,14 @@ if (-not (Test-Path -LiteralPath $config -PathType Leaf)) {
     throw "Configuracao nao encontrada: $config"
 }
 
+# Exigimos -Force para evitar substituir silenciosamente uma tarefa existente.
 $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($existing -and -not $Force) {
     throw "A tarefa '$TaskName' ja existe. Use -Force para substitui-la."
 }
 
+# A tarefa usa o mesmo usuário que instalou o TxLink. A variável de senha MySQL
+# precisa estar disponível para esse usuário.
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $action = New-ScheduledTaskAction `
     -Execute $executable `
@@ -32,6 +37,7 @@ $principal = New-ScheduledTaskPrincipal `
     -UserId $identity `
     -LogonType Interactive `
     -RunLevel Highest
+# Em falhas transitórias, o Windows tenta reiniciar o processo a cada minuto.
 $settings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable `
     -AllowStartIfOnBatteries `

@@ -1,3 +1,5 @@
+"""Testes do esquema, migrações, eventos e fila durável do SQLite."""
+
 from __future__ import annotations
 
 import sqlite3
@@ -13,7 +15,10 @@ from tests.helpers import CANCELLATION_XML, NFSE_XML, write_config
 
 
 class StorageTests(unittest.TestCase):
+    """Protege a consolidação e os estados pendente/enviado."""
+
     def test_initialization_adds_mysql_timestamp_to_existing_database(self) -> None:
+        """Banco anterior recebe a coluna do monitor sem perder dados."""
         with tempfile.TemporaryDirectory() as temp_dir:
             database_path = Path(temp_dir) / "legacy.sqlite3"
             with closing(sqlite3.connect(database_path)) as connection:
@@ -43,6 +48,7 @@ class StorageTests(unittest.TestCase):
             self.assertIn("mysql_enviado_em", columns)
 
     def test_schema_and_upsert_are_idempotent(self) -> None:
+        """Repetição igual não duplica; alteração reabre a sincronização."""
         with tempfile.TemporaryDirectory() as temp_dir:
             config = write_config(Path(temp_dir))
             repository = SqliteRepository(config.pipeline.database_path)
@@ -75,6 +81,7 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(xml, NFSE_XML)
 
     def test_event_updates_existing_note_and_reopens_delivery(self) -> None:
+        """Evento altera situação/código e preserva o XML original da nota."""
         with tempfile.TemporaryDirectory() as temp_dir:
             config = write_config(Path(temp_dir))
             repository = SqliteRepository(config.pipeline.database_path)

@@ -1,3 +1,5 @@
+"""Bloqueio de processo para proteger o SQLite contra execuções concorrentes."""
+
 from __future__ import annotations
 
 import os
@@ -7,15 +9,19 @@ from typing import IO
 
 
 class AlreadyRunningError(RuntimeError):
+    """Indica que outro processo TxLink já possui o arquivo de bloqueio."""
     pass
 
 
 class InstanceLock:
+    """Lock portátil; nesta versão Windows utiliza ``msvcrt.locking``."""
     def __init__(self, path: Path):
+        """Define o arquivo auxiliar associado ao banco SQLite em uso."""
         self.path = path
         self._file: IO[bytes] | None = None
 
     def __enter__(self) -> "InstanceLock":
+        """Abre e bloqueia o primeiro byte do arquivo sem aguardar."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._file = self.path.open("a+b")
         if self.path.stat().st_size == 0:
@@ -43,6 +49,7 @@ class InstanceLock:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        """Libera o lock mesmo quando o ciclo termina com exceção."""
         if self._file is None:
             return
         try:

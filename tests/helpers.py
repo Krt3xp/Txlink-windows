@@ -1,3 +1,9 @@
+"""XMLs mínimos e fábrica de configuração compartilhados pelos testes.
+
+Os arquivos existem apenas em memória ou em diretórios temporários; a suíte não
+usa os XMLs reais do SAAM nem os bancos de produção.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -37,6 +43,7 @@ CANCELLATION_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
 
 
 def write_config(root: Path, *, mysql_enabled: bool = False) -> AppConfig:
+    """Cria um TOML temporário válido e devolve sua configuração carregada."""
     config_path = root / "config.toml"
     config_path.write_text(
         f"""

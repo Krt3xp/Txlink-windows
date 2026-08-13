@@ -1,3 +1,5 @@
+"""Testes da leitura e normalização do arquivo de configuração."""
+
 from __future__ import annotations
 
 import tempfile
@@ -9,7 +11,10 @@ from tests.helpers import write_config
 
 
 class ConfigTests(unittest.TestCase):
+    """Confirma caminhos, unidades e destino MySQL definidos pelo TOML."""
+
     def test_loads_pipeline_mysql_and_unit(self) -> None:
+        """Caminhos relativos e CNPJ pontuado devem ser normalizados."""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = write_config(root)

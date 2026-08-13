@@ -1,3 +1,5 @@
+"""Testes transacionais do envio MySQL sem acessar um servidor real."""
+
 from __future__ import annotations
 
 import tempfile
@@ -11,16 +13,21 @@ from tests.helpers import NFSE_XML, write_config
 
 
 class FakeCursor:
+    """Cursor mínimo que registra SQL/valores e pode simular uma falha."""
     def __init__(self, connection: "FakeConnection"):
+        """Mantém referência à conexão falsa que acumula as observações."""
         self.connection = connection
 
     def __enter__(self) -> "FakeCursor":
+        """Imita o protocolo de contexto oferecido pelo cursor PyMySQL."""
         return self
 
     def __exit__(self, *_: object) -> None:
+        """Não suprime exceções produzidas dentro do bloco de teste."""
         return None
 
     def executemany(self, sql: str, values: list[tuple[object, ...]]) -> None:
+        """Registra o lote ou produz a indisponibilidade solicitada pelo teste."""
         if self.connection.fail:
             raise RuntimeError("mysql indisponivel")
         self.connection.sql = sql
@@ -28,7 +35,9 @@ class FakeCursor:
 
 
 class FakeConnection:
+    """Conexão falsa usada para observar COMMIT, ROLLBACK e fechamento."""
     def __init__(self, *, fail: bool = False):
+        """Inicializa contadores e permite ativar uma falha determinística."""
         self.fail = fail
         self.sql = ""
         self.values: list[tuple[object, ...]] = []
@@ -37,20 +46,27 @@ class FakeConnection:
         self.closed = False
 
     def cursor(self) -> FakeCursor:
+        """Fornece cursor compatível com a interface usada pelo serviço."""
         return FakeCursor(self)
 
     def commit(self) -> None:
+        """Conta confirmações sem acessar o MySQL real."""
         self.commits += 1
 
     def rollback(self) -> None:
+        """Conta reversões sem acessar o MySQL real."""
         self.rollbacks += 1
 
     def close(self) -> None:
+        """Registra que o serviço sempre liberou a conexão."""
         self.closed = True
 
 
 class MysqlDeliveryTests(unittest.TestCase):
+    """Protege UPSERT, mapeamento de campos e recuperação de falhas."""
+
     def test_upserts_nf_importada_and_marks_sqlite_after_commit(self) -> None:
+        """A linha só pode ser marcada como enviada depois do COMMIT."""
         with tempfile.TemporaryDirectory() as temp_dir:
             config = write_config(Path(temp_dir), mysql_enabled=True)
             repository = SqliteRepository(config.pipeline.database_path)
@@ -78,6 +94,7 @@ class MysqlDeliveryTests(unittest.TestCase):
             self.assertEqual(repository.status()["pendentes"], 0)
 
     def test_mysql_failure_keeps_row_pending(self) -> None:
+        """Falha no destino executa ROLLBACK e preserva a pendência local."""
         with tempfile.TemporaryDirectory() as temp_dir:
             config = write_config(Path(temp_dir), mysql_enabled=True)
             repository = SqliteRepository(config.pipeline.database_path)

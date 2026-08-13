@@ -1,3 +1,10 @@
+"""Leitura tolerante de XMLs de NFS-e e eventos do padrão nacional.
+
+Os fornecedores podem gerar XMLs com namespaces e pequenas diferenças de
+estrutura. Por isso, o parser procura caminhos alternativos conhecidos em vez
+de depender de um prefixo XML específico.
+"""
+
 from __future__ import annotations
 
 import re
@@ -12,11 +19,13 @@ from taxlink_nfse.config import normalize_tax_id
 
 
 class XmlParseError(ValueError):
+    """Erro de conteúdo restrito ao arquivo atual; não encerra toda a varredura."""
     pass
 
 
 @dataclass(frozen=True, slots=True)
 class ParsedXmlDocument:
+    """Representação normalizada de uma nota ou evento antes da persistência."""
     chave_acesso: str
     arquivo_xml: bytes
     fornecedor: str = ""
@@ -35,6 +44,7 @@ class NfseXmlParser:
     """Parser tolerante a namespaces para XMLs do leiaute nacional da NFS-e."""
 
     def parse_file(self, path: Path) -> ParsedXmlDocument:
+        """Lê os bytes do arquivo para preservar integralmente o XML original."""
         try:
             xml_bytes = path.read_bytes()
         except OSError as exc:
@@ -42,11 +52,14 @@ class NfseXmlParser:
         return self.parse(xml_bytes)
 
     def parse(self, xml_bytes: bytes) -> ParsedXmlDocument:
+        """Identifica se o documento é uma NFS-e ou um evento reconhecido."""
         try:
             root = ET.fromstring(xml_bytes)
         except ET.ParseError as exc:
             raise XmlParseError(f"XML invalido: {exc}") from exc
 
+        # Uma nota possui infNFSe. Sem esse elemento, tentamos interpretar o
+        # documento como evento vinculado pela chave de acesso.
         info = self._first_element(root, "infNFSe")
         if info is not None:
             return self._parse_invoice(root, info, xml_bytes)
@@ -58,9 +71,11 @@ class NfseXmlParser:
     def _parse_invoice(
         self, root: ET.Element, info: ET.Element, xml_bytes: bytes
     ) -> ParsedXmlDocument:
+        """Extrai os campos necessários ao SQLite e ao MySQL de uma NFS-e."""
         chave = self.extract_access_key(root)
         if not chave:
             raise XmlParseError("NFS-e sem chave de acesso.")
+        # Os caminhos alternativos cobrem variações observadas no leiaute.
         value = self._find_text(
             info,
             ("valores", "vServPrest", "vServ"),
@@ -108,9 +123,12 @@ class NfseXmlParser:
     def _parse_event(
         self, root: ET.Element, xml_bytes: bytes
     ) -> ParsedXmlDocument | None:
+        """Extrai chave, código, data e situação de um XML de evento."""
         chave = self.extract_access_key(root)
         event_code = ""
         event_description = ""
+        # Alguns eventos codificam o tipo no nome do elemento, por exemplo
+        # e101101. Outros usam tpEvento/tipoEvento; ambos são aceitos.
         for element in root.iter():
             match = re.fullmatch(r"e(\d{6})", self.local_name(element.tag), re.I)
             if match:
@@ -132,6 +150,8 @@ class NfseXmlParser:
         if not chave or not (event_code or "EVENT" in description or "CANC" in description):
             return None
 
+        # A situação amigável é mantida no SQLite. No MySQL, o contrato atual
+        # recebe o código em nf_cod_evento.
         if event_code in {"101101", "105104", "305101", "110111"} or "CANC" in description:
             situacao = "CANCELADA"
         elif event_code in {"105102", "110112"} or "SUBST" in description:
@@ -151,6 +171,7 @@ class NfseXmlParser:
         )
 
     def extract_access_key(self, root: ET.Element) -> str:
+        """Obtém e normaliza a chave tanto de notas quanto de eventos."""
         info = self._first_element(root, "infNFSe")
         if info is not None:
             raw_id = str(info.attrib.get("Id") or info.attrib.get("id") or "")
@@ -160,6 +181,7 @@ class NfseXmlParser:
         return normalize_access_key(self._find_text(root, ("chNFSe",)))
 
     def _extract_nsu(self, root: ET.Element) -> int | None:
+        """Lê NSU quando presente e ignora valores inválidos/negativos."""
         value = self._find_text(root, ("NSU",), ("nsu",))
         if not value:
             return None
@@ -170,6 +192,7 @@ class NfseXmlParser:
         return nsu if nsu >= 0 else None
 
     def _find_text(self, root: ET.Element, *paths: Sequence[str]) -> str:
+        """Retorna o primeiro texto não vazio encontrado nos caminhos dados."""
         for path in paths:
             nodes: Iterable[ET.Element]
             if len(path) == 1:
@@ -194,6 +217,7 @@ class NfseXmlParser:
         return ""
 
     def _first_element(self, root: ET.Element, local_name: str) -> ET.Element | None:
+        """Localiza elemento ignorando o namespace escrito entre chaves."""
         return next(
             (item for item in root.iter() if self.local_name(item.tag) == local_name),
             None,
@@ -201,10 +225,12 @@ class NfseXmlParser:
 
     @staticmethod
     def local_name(tag: str) -> str:
+        """Remove o namespace de uma tag ElementTree."""
         return tag.rsplit("}", 1)[-1]
 
 
 def normalize_access_key(value: object) -> str:
+    """Remove prefixos/separadores e padroniza a chave em maiúsculas."""
     normalized = re.sub(r"[^0-9A-Za-z]", "", str(value or ""))
     lowered = normalized.lower()
     if lowered.startswith("nfse"):
@@ -215,6 +241,7 @@ def normalize_access_key(value: object) -> str:
 
 
 def parse_decimal(value: object) -> Decimal | None:
+    """Converte valor monetário sem usar ponto flutuante binário."""
     text = str(value or "").strip()
     if not text:
         return None
@@ -225,6 +252,7 @@ def parse_decimal(value: object) -> Decimal | None:
 
 
 def normalize_datetime(value: object) -> str:
+    """Normaliza datas ISO quando possível, preservando texto desconhecido."""
     text = str(value or "").strip()
     if not text:
         return ""

@@ -1,3 +1,10 @@
+"""Sincronização das pendências do SQLite com ``nf_importada`` no MySQL.
+
+O envio usa UPSERT em vez de escolher manualmente entre INSERT e UPDATE. Assim,
+uma repetição causada por queda após o COMMIT continua segura e não duplica a
+nota, desde que ``nf_chave_acesso`` permaneça única no MySQL.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -14,16 +21,18 @@ from taxlink_nfse.storage import SqliteRepository
 
 @dataclass(frozen=True, slots=True)
 class MysqlDeliveryResult:
+    """Resumo de uma sincronização apresentado como JSON e nos logs."""
     enabled: bool
     sent: int
     pending: int
 
     def as_dict(self) -> dict[str, object]:
+        """Converte o resultado imutável em uma estrutura serializável."""
         return {"enabled": self.enabled, "sent": self.sent, "pending": self.pending}
 
 
 class MysqlDeliveryService:
-    """Upsert pending SQLite rows into ``work7078_cont_app.nf_importada``."""
+    """Envia linhas pendentes para ``work7078_cont_app.nf_importada``."""
 
     def __init__(
         self,
@@ -32,22 +41,28 @@ class MysqlDeliveryService:
         repository: SqliteRepository,
         connector: Callable[[], Any] | None = None,
     ):
+        """Prepara o serviço e permite injetar uma conexão falsa nos testes."""
         self.config = config
         self.repository = repository
+        # O CNPJ da unidade enviado ao MySQL vem da configuração associada ao
+        # system_unit_id gravado na linha do SQLite.
         self.units_by_id = {unit.system_unit_id: unit for unit in units}
         self._connector = connector or self._connect
         self._execution_lock = threading.Lock()
         self.logger = logging.getLogger(__name__)
 
     def send_pending(self) -> MysqlDeliveryResult:
+        """Garante que somente uma sincronização ocorra por objeto de serviço."""
         with self._execution_lock:
             return self._send_pending_locked()
 
     def _send_pending_locked(self) -> MysqlDeliveryResult:
+        """Entrega lotes até não restar nenhuma linha com ``enviado_mysql=0``."""
         status = self.repository.status()
         if not self.config.enabled:
             return MysqlDeliveryResult(False, 0, int(status["pendentes"]))
 
+        # Lotes limitam memória, tamanho da transação e tempo de retenção de lock.
         rows = self.repository.pending_mysql(self.config.batch_size)
         if not rows:
             return MysqlDeliveryResult(True, 0, 0)
@@ -63,12 +78,14 @@ class MysqlDeliveryService:
                             self._upsert_sql(),
                             [self._mysql_values(row) for row in rows],
                         )
+                    # O SQLite só será marcado após este COMMIT confirmar que o
+                    # lote foi persistido no banco de destino.
                     connection.commit()
                 except Exception:
                     connection.rollback()
                     raise
-                # If the process stops after the MySQL commit, retrying is safe:
-                # nf_importada has a unique key and this statement is an upsert.
+                # Se o processo parar entre o COMMIT e esta marcação, a linha
+                # continuará pendente. O reenvio é seguro graças ao UPSERT.
                 self.repository.mark_mysql_sent(ids)
                 sent += len(ids)
                 rows = self.repository.pending_mysql(self.config.batch_size)
@@ -79,12 +96,14 @@ class MysqlDeliveryService:
         return MysqlDeliveryResult(True, sent, pending)
 
     def _connect(self) -> Any:
+        """Abre conexão transacional usando senha obtida do ambiente Windows."""
         try:
             import pymysql
         except ImportError as exc:
             raise RuntimeError(
                 "Instale PyMySQL para habilitar o envio direto ao MySQL."
             ) from exc
+        # A senha não é lida do TOML para evitar credencial versionada no Git.
         password = os.environ.get(self.config.password_env)
         if password is None:
             raise RuntimeError(
@@ -104,6 +123,11 @@ class MysqlDeliveryService:
         )
 
     def _upsert_sql(self) -> str:
+        """Monta o contrato de inserção/atualização da tabela de destino.
+
+        A chave única de ``nf_chave_acesso`` decide se o MySQL insere uma nota
+        nova ou atualiza a já existente. Eventos usam o mesmo caminho.
+        """
         table = self.config.table
         return f"""
             INSERT INTO `{table}` (
@@ -133,6 +157,7 @@ class MysqlDeliveryService:
         """
 
     def _mysql_values(self, row: dict[str, Any]) -> tuple[Any, ...]:
+        """Converte uma linha SQLite para a mesma ordem das colunas do UPSERT."""
         system_unit_id = int(row["system_unit_id"])
         unit = self.units_by_id.get(system_unit_id)
         xml = row["arquivo_xml"]
@@ -141,6 +166,7 @@ class MysqlDeliveryService:
         return (
             unit.tax_id if unit is not None else None,
             row["cnpj_fornecedor"],
+            # Nome/razão social extraído de xNome no XML.
             row["fornecedor"],
             row["numero_nota"],
             _mysql_datetime(row["emissao"]),
@@ -154,6 +180,7 @@ class MysqlDeliveryService:
 
 
 def _mysql_datetime(value: Any) -> str | None:
+    """Adapta data ISO do XML ao tipo DATETIME, que não armazena fuso."""
     if value in (None, ""):
         return None
     # MySQL DATETIME has no timezone component. The XML wall-clock value is kept.
@@ -161,6 +188,7 @@ def _mysql_datetime(value: Any) -> str | None:
 
 
 def _xml_text(xml: bytes) -> str:
+    """Decodifica o BLOB respeitando o encoding declarado pelo próprio XML."""
     declaration = re.search(
         br"<\?xml[^>]*encoding=[\"']([A-Za-z0-9._-]+)[\"']", xml[:200], re.I
     )

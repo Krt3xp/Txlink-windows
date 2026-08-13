@@ -1,3 +1,5 @@
+"""Configuração centralizada dos logs do terminal e do arquivo rotativo."""
+
 from __future__ import annotations
 
 import logging
@@ -6,6 +8,11 @@ from pathlib import Path
 
 
 def configure_logging(log_path: Path, verbose: bool = False) -> None:
+    """Configura logging sem permitir crescimento ilimitado do arquivo.
+
+    São mantidos até dez arquivos de 10 MB. O mesmo conteúdo é enviado ao
+    console, quando ele existe, e ao arquivo definido no ``config.toml``.
+    """
     log_path.parent.mkdir(parents=True, exist_ok=True)
     level = logging.DEBUG if verbose else logging.INFO
     formatter = logging.Formatter(
@@ -14,6 +21,7 @@ def configure_logging(log_path: Path, verbose: bool = False) -> None:
     )
     root = logging.getLogger()
     root.setLevel(level)
+    # Evita duplicar mensagens se a função for chamada mais de uma vez em testes.
     root.handlers.clear()
 
     console = logging.StreamHandler()

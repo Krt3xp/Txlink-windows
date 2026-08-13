@@ -1,12 +1,16 @@
 [pipeline]
+# SQLite e log ficam locais. A pasta abaixo e produzida pelo SAAM e nunca e
+# alterada, movida ou excluida pelo TxLink.
 database_path = "data/taxlink-nfse.sqlite3"
 log_path = "logs/taxlink-nfse.log"
 # Use aspas simples para caminhos Windows, evitando escapar cada barra invertida.
 xml_directory = 'C:\SAAM\XML\XML NFSE'
+# Intervalo entre ciclos do comando run; recursive percorre CNPJ\Ano\Mes.
 scan_interval_seconds = 60
 recursive = true
 
 [mysql]
+# Habilite depois de validar host, usuario, tabela e variavel da senha.
 enabled = false
 host = "127.0.0.1"
 port = 3306
@@ -14,6 +18,7 @@ database = "work7078_cont_app"
 username = "taxlink"
 password_env = "TAXLINK_MYSQL_PASSWORD"
 table = "nf_importada"
+# Limites evitam espera longa e transacoes muito grandes em caso de falha.
 connect_timeout_seconds = 15
 batch_size = 100
 

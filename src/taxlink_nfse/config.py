@@ -1,3 +1,10 @@
+"""Leitura e validação do arquivo ``config.toml``.
+
+Os caminhos relativos são resolvidos a partir da pasta do próprio arquivo de
+configuração. A senha MySQL não é aceita no TOML: apenas o nome da variável de
+ambiente que contém a senha é armazenado no arquivo.
+"""
+
 from __future__ import annotations
 
 import re
@@ -20,6 +27,7 @@ def normalize_tax_id(value: object) -> str:
 
 @dataclass(frozen=True, slots=True)
 class PipelineConfig:
+    """Parâmetros do diretório de entrada, SQLite, log e periodicidade."""
     database_path: Path
     xml_directory: Path
     log_path: Path
@@ -29,6 +37,7 @@ class PipelineConfig:
 
 @dataclass(frozen=True, slots=True)
 class MysqlConfig:
+    """Dados não secretos necessários para conectar e enviar ao MySQL."""
     enabled: bool
     host: str
     port: int
@@ -40,6 +49,7 @@ class MysqlConfig:
     batch_size: int
 
     def validate(self) -> None:
+        """Impede nomes de tabela inseguros e conexões habilitadas incompletas."""
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.table):
             raise ValueError("mysql.table deve conter apenas letras, numeros e underscore.")
         if not self.enabled:
@@ -52,6 +62,7 @@ class MysqlConfig:
 
 @dataclass(frozen=True, slots=True)
 class UnitConfig:
+    """Relaciona o CNPJ encontrado no XML ao ID da unidade no sistema destino."""
     code: str
     system_unit_id: int
     tax_id: str
@@ -60,6 +71,7 @@ class UnitConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "UnitConfig":
+        """Converte e valida uma entrada ``[[units]]`` do TOML."""
         code = str(data.get("code", "")).strip()
         system_unit_id = int(data.get("system_unit_id", 0))
         unit = cls(
@@ -80,6 +92,7 @@ class UnitConfig:
 
 @dataclass(frozen=True, slots=True)
 class AppConfig:
+    """Configuração completa e imutável utilizada durante a execução."""
     source_path: Path
     pipeline: PipelineConfig
     mysql: MysqlConfig
@@ -87,12 +100,15 @@ class AppConfig:
 
     @classmethod
     def load(cls, path: str | Path) -> "AppConfig":
+        """Carrega o TOML, aplica padrões e rejeita ambiguidades entre unidades."""
         source_path = Path(path).expanduser().resolve()
         if not source_path.is_file():
             raise FileNotFoundError(f"Arquivo de configuracao nao encontrado: {source_path}")
         with source_path.open("rb") as config_file:
             raw = tomllib.load(config_file)
 
+        # Manter caminhos relativos ao config permite mover a pasta completa da
+        # aplicação sem reescrever database_path e log_path.
         base_dir = source_path.parent
         pipeline_raw = dict(raw.get("pipeline") or {})
         mysql_raw = dict(raw.get("mysql") or {})
@@ -149,6 +165,7 @@ class AppConfig:
 
 
 def _resolve_path(base_dir: Path, value: str) -> Path:
+    """Transforma um caminho do TOML em caminho absoluto normalizado."""
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = base_dir / path
@@ -156,6 +173,7 @@ def _resolve_path(base_dir: Path, value: str) -> Path:
 
 
 def _positive_int(data: dict[str, Any], key: str, default: int) -> int:
+    """Lê uma configuração inteira que obrigatoriamente deve ser positiva."""
     value = int(data.get(key, default))
     if value <= 0:
         raise ValueError(f"{key} deve ser maior que zero.")
@@ -163,6 +181,7 @@ def _positive_int(data: dict[str, Any], key: str, default: int) -> int:
 
 
 def _port(value: object, key: str) -> int:
+    """Valida uma porta TCP dentro do intervalo permitido."""
     port = int(value)
     if not 1 <= port <= 65535:
         raise ValueError(f"{key} deve estar entre 1 e 65535.")

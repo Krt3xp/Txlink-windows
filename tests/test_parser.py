@@ -1,3 +1,5 @@
+"""Testes dos campos extraídos de notas, eventos e XMLs inválidos."""
+
 from __future__ import annotations
 
 import unittest
@@ -8,7 +10,10 @@ from tests.helpers import CANCELLATION_XML, NFSE_XML
 
 
 class ParserTests(unittest.TestCase):
+    """Garante o contrato normalizado entregue à camada de persistência."""
+
     def test_parses_nfse_file_fields(self) -> None:
+        """Extrai chave, fornecedor, tomador, número, valor e XML original."""
         document = NfseXmlParser().parse(NFSE_XML)
 
         self.assertFalse(document.is_event)
@@ -24,6 +29,7 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(document.arquivo_xml, NFSE_XML)
 
     def test_parses_cancellation_event(self) -> None:
+        """Reconhece o código 101101 como cancelamento."""
         document = NfseXmlParser().parse(CANCELLATION_XML)
 
         self.assertTrue(document.is_event)
@@ -31,6 +37,7 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(document.situacao, "CANCELADA")
 
     def test_rejects_unrelated_xml(self) -> None:
+        """Arquivos XML alheios ao domínio não podem criar registros."""
         with self.assertRaises(XmlParseError):
             NfseXmlParser().parse(b"<root><value>1</value></root>")
 

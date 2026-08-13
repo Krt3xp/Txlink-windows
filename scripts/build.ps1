@@ -1,9 +1,13 @@
+# Gera os dois executáveis Windows descritos em packaging/taxlink-nfse.spec.
+# O executável comum mostra console; o sufixo -service roda sem janela.
 param(
     [string]$Python = "python"
 )
 
 $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
+# Push/Pop-Location garantem caminhos corretos sem mudar permanentemente o
+# diretório atual de quem chamou o script.
 Push-Location $projectRoot
 try {
     & $Python -m PyInstaller --clean --noconfirm packaging/taxlink-nfse.spec
