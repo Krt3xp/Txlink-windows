@@ -79,6 +79,7 @@ class SqliteRepository:
                 system_unit_id   INTEGER       NOT NULL CHECK(system_unit_id > 0),
                 fornecedor       TEXT          DEFAULT NULL,
                 cnpj_fornecedor  TEXT          DEFAULT NULL,
+                nf_detalhe       TEXT          DEFAULT NULL,
                 chave_acesso     TEXT          NOT NULL,
                 codigo_evento    TEXT          DEFAULT NULL,
                 numero_nota      TEXT          DEFAULT NULL,
@@ -122,6 +123,12 @@ class SqliteRepository:
                      WHERE enviado_mysql = 1
                     """
                 )
+        # Descrição do serviço extraída do XML e enviada à coluna homônima do
+        # MySQL. A migração preserva todas as linhas do banco existente.
+        if "nf_detalhe" not in columns:
+            connection.execute(
+                "ALTER TABLE taxlink_nfse ADD COLUMN nf_detalhe TEXT DEFAULT NULL"
+            )
         for name, indexed_columns in indexes.items():
             unique = "UNIQUE " if name == "uk_taxlink_chave_unit" else ""
             connection.execute(
@@ -154,10 +161,11 @@ class SqliteRepository:
                 connection.execute(
                     """
                     INSERT INTO taxlink_nfse (
-                        system_unit_id, fornecedor, cnpj_fornecedor, chave_acesso,
-                        codigo_evento, numero_nota, emissao, valor_nfs, arquivo_xml,
-                        nsu, situacao, enviado_mysql, importado_em, atualizado_em
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                        system_unit_id, fornecedor, cnpj_fornecedor, nf_detalhe,
+                        chave_acesso, codigo_evento, numero_nota, emissao,
+                        valor_nfs, arquivo_xml, nsu, situacao, enviado_mysql,
+                        importado_em, atualizado_em
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                     """,
                     self._invoice_values(system_unit_id, document, now, now),
                 )
@@ -172,6 +180,7 @@ class SqliteRepository:
             values = {
                 "fornecedor": document.fornecedor or None,
                 "cnpj_fornecedor": document.cnpj_fornecedor or None,
+                "nf_detalhe": document.nf_detalhe or None,
                 "codigo_evento": event_code or None,
                 "numero_nota": document.numero_nota or None,
                 "emissao": document.emissao or None,
@@ -186,9 +195,10 @@ class SqliteRepository:
             connection.execute(
                 """
                 UPDATE taxlink_nfse
-                   SET fornecedor = ?, cnpj_fornecedor = ?, codigo_evento = ?,
-                       numero_nota = ?, emissao = ?, valor_nfs = ?, arquivo_xml = ?,
-                       nsu = ?, situacao = ?, enviado_mysql = 0, atualizado_em = ?
+                   SET fornecedor = ?, cnpj_fornecedor = ?, nf_detalhe = ?,
+                       codigo_evento = ?, numero_nota = ?, emissao = ?,
+                       valor_nfs = ?, arquivo_xml = ?, nsu = ?, situacao = ?,
+                       enviado_mysql = 0, atualizado_em = ?
                  WHERE id = ?
                 """,
                 (*values.values(), now, int(current["id"])),
@@ -266,6 +276,7 @@ class SqliteRepository:
             system_unit_id,
             document.fornecedor or None,
             document.cnpj_fornecedor or None,
+            document.nf_detalhe or None,
             document.chave_acesso,
             document.codigo_evento or None,
             document.numero_nota or None,

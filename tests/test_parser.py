@@ -23,6 +23,7 @@ class ParserTests(unittest.TestCase):
         )
         self.assertEqual(document.fornecedor, "Fornecedor Teste")
         self.assertEqual(document.cnpj_fornecedor, "28524508000108")
+        self.assertEqual(document.nf_detalhe, "Serviço mensal de impressão")
         self.assertEqual(document.unidade_cnpj, "05029600000368")
         self.assertEqual(document.numero_nota, "12345")
         self.assertEqual(document.valor_nfs, Decimal("1500.45"))
@@ -35,6 +36,14 @@ class ParserTests(unittest.TestCase):
         self.assertTrue(document.is_event)
         self.assertEqual(document.codigo_evento, "101101")
         self.assertEqual(document.situacao, "CANCELADA")
+
+    def test_parses_service_description_from_alternative_layout(self) -> None:
+        """Aceita Discriminacao quando o XML municipal não usa xDescServ."""
+        alternative = NFSE_XML.replace(b"xDescServ", b"Discriminacao")
+
+        document = NfseXmlParser().parse(alternative)
+
+        self.assertEqual(document.nf_detalhe, "Serviço mensal de impressão")
 
     def test_rejects_unrelated_xml(self) -> None:
         """Arquivos XML alheios ao domínio não podem criar registros."""

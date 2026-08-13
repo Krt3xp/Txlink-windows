@@ -14,8 +14,8 @@ não faz parte desta versão.
 ## Como a aplicação funciona
 
 1. Consulta recursivamente o diretório definido em `pipeline.xml_directory`.
-2. Lê os XMLs e extrai fornecedor, CNPJ, número, chave de acesso, emissão,
-   valor, evento e o conteúdo integral do arquivo.
+2. Lê os XMLs e extrai fornecedor, CNPJ, descrição do serviço, número, chave de
+   acesso, emissão, valor, evento e o conteúdo integral do arquivo.
 3. Insere ou atualiza os dados na tabela SQLite `taxlink_nfse`.
 4. Marca notas novas ou alteradas com `enviado_mysql = 0`.
 5. Envia os registros pendentes para `work7078_cont_app.nf_importada`.
@@ -195,6 +195,7 @@ SELECT
     id,
     nf_numero,
     nf_fornecedor,
+    nf_detalhe,
     nf_fornecedor_cnpj,
     nf_valor,
     nf_chave_acesso,
@@ -281,6 +282,7 @@ CREATE TABLE IF NOT EXISTS taxlink_nfse (
     system_unit_id   INTEGER NOT NULL,
     fornecedor       TEXT,
     cnpj_fornecedor  TEXT,
+    nf_detalhe       TEXT,
     chave_acesso     TEXT NOT NULL,
     codigo_evento    TEXT,
     numero_nota      TEXT,
@@ -318,6 +320,11 @@ WHERE fornecedor IS NOT NULL
 Em seguida, execute `taxlink-nfse --config config.toml sync-mysql`. O UPSERT
 preencherá `nf_fornecedor` nas notas existentes e o TxLink voltará a marcar os
 registros como enviados.
+
+O campo `taxlink_nfse.nf_detalhe` armazena a descrição do serviço. No leiaute
+nacional, o valor é extraído de `xDescServ`; layouts alternativos também podem
+usar `Discriminacao` ou `DescricaoServico`. O mesmo conteúdo é enviado para
+`nf_importada.nf_detalhe`.
 
 ## Arquivos que não são enviados pelo Git
 

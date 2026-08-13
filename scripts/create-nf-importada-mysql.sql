@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS nf_importada (
     nf_fornecedor_cnpj VARCHAR(20),
     -- Nome/razao social extraido do xNome do prestador no XML.
     nf_fornecedor VARCHAR(250),
+    -- Descricao detalhada do servico, normalmente extraida de xDescServ.
+    nf_detalhe TEXT,
     nf_numero VARCHAR(20),
     nf_emissao DATETIME,
     nf_valor DOUBLE,

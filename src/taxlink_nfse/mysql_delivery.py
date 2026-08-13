@@ -134,6 +134,7 @@ class MysqlDeliveryService:
                 nf_unidade_cnpj,
                 nf_fornecedor_cnpj,
                 nf_fornecedor,
+                nf_detalhe,
                 nf_numero,
                 nf_emissao,
                 nf_valor,
@@ -142,11 +143,12 @@ class MysqlDeliveryService:
                 nf_xml,
                 nota_fiscal_id,
                 system_unit_id
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 nf_unidade_cnpj = VALUES(nf_unidade_cnpj),
                 nf_fornecedor_cnpj = VALUES(nf_fornecedor_cnpj),
                 nf_fornecedor = VALUES(nf_fornecedor),
+                nf_detalhe = VALUES(nf_detalhe),
                 nf_numero = VALUES(nf_numero),
                 nf_emissao = VALUES(nf_emissao),
                 nf_valor = VALUES(nf_valor),
@@ -168,6 +170,8 @@ class MysqlDeliveryService:
             row["cnpj_fornecedor"],
             # Nome/razão social extraído de xNome no XML.
             row["fornecedor"],
+            # Descrição do serviço extraída principalmente de xDescServ.
+            row["nf_detalhe"],
             row["numero_nota"],
             _mysql_datetime(row["emissao"]),
             Decimal(str(row["valor_nfs"])) if row["valor_nfs"] is not None else None,

@@ -83,13 +83,15 @@ class MysqlDeliveryTests(unittest.TestCase):
             self.assertIn("INSERT INTO `nf_importada`", fake.sql)
             self.assertIn("ON DUPLICATE KEY UPDATE", fake.sql)
             self.assertIn("nf_fornecedor = VALUES(nf_fornecedor)", fake.sql)
+            self.assertIn("nf_detalhe = VALUES(nf_detalhe)", fake.sql)
             self.assertEqual(fake.values[0][0], "05029600000368")
             self.assertEqual(fake.values[0][2], "Fornecedor Teste")
+            self.assertEqual(fake.values[0][3], "Serviço mensal de impressão")
             self.assertEqual(
-                fake.values[0][6],
+                fake.values[0][7],
                 "330455705029600000368000000000000000000000001",
             )
-            self.assertEqual(fake.values[0][10], 7)
+            self.assertEqual(fake.values[0][11], 7)
             self.assertEqual(fake.commits, 1)
             self.assertEqual(repository.status()["pendentes"], 0)
 

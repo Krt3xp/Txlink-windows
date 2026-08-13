@@ -46,6 +46,7 @@ class StorageTests(unittest.TestCase):
                     for row in connection.execute("PRAGMA table_info(taxlink_nfse)")
                 }
             self.assertIn("mysql_enviado_em", columns)
+            self.assertIn("nf_detalhe", columns)
 
     def test_schema_and_upsert_are_idempotent(self) -> None:
         """Repetição igual não duplica; alteração reabre a sincronização."""
@@ -77,6 +78,7 @@ class StorageTests(unittest.TestCase):
                 ).fetchone()[0]
             self.assertIn("enviado_mysql", columns)
             self.assertIn("mysql_enviado_em", columns)
+            self.assertIn("nf_detalhe", columns)
             self.assertIn("nota_fiscal_id", columns)
             self.assertEqual(xml, NFSE_XML)
 
@@ -97,6 +99,7 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(len(pending), 1)
             self.assertEqual(pending[0]["codigo_evento"], "101101")
             self.assertEqual(pending[0]["situacao"], "CANCELADA")
+            self.assertEqual(pending[0]["nf_detalhe"], "Serviço mensal de impressão")
             self.assertEqual(pending[0]["arquivo_xml"], NFSE_XML)
 
 

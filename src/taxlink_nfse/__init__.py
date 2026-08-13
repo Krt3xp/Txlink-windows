@@ -5,4 +5,4 @@ SAAM, consolida as notas no SQLite local e sincroniza as pendências com o MySQL
 O número abaixo identifica esta versão do código e não a estrutura do banco.
 """
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"

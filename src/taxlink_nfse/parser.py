@@ -30,6 +30,7 @@ class ParsedXmlDocument:
     arquivo_xml: bytes
     fornecedor: str = ""
     cnpj_fornecedor: str = ""
+    nf_detalhe: str = ""
     unidade_cnpj: str = ""
     codigo_evento: str = ""
     numero_nota: str = ""
@@ -95,6 +96,18 @@ class NfseXmlParser:
                 self._find_text(
                     info, ("prest", "CNPJ"), ("prest", "CPF"), ("emit", "CNPJ")
                 )
+            ),
+            # No leiaute nacional a descrição detalhada fica em xDescServ.
+            # Os nomes adicionais atendem variações de layouts municipais.
+            nf_detalhe=self._find_text(
+                info,
+                ("serv", "cServ", "xDescServ"),
+                ("cServ", "xDescServ"),
+                ("xDescServ",),
+                ("Discriminacao",),
+                ("discriminacao",),
+                ("DescricaoServico",),
+                ("descricaoServico",),
             ),
             unidade_cnpj=normalize_tax_id(
                 self._find_text(

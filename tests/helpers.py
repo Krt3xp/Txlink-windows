@@ -21,6 +21,7 @@ NFSE_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
         <dhEmi>2026-07-20T10:30:00-03:00</dhEmi>
         <prest><CNPJ>28524508000108</CNPJ><xNome>Fornecedor Teste</xNome></prest>
         <toma><CNPJ>05029600000368</CNPJ><xNome>Unidade Teste</xNome></toma>
+        <serv><cServ><xDescServ>Servi&#231;o mensal de impress&#227;o</xDescServ></cServ></serv>
         <valores><vServPrest><vServ>1500.45</vServ></vServPrest></valores>
       </infDPS>
     </DPS>
