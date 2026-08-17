@@ -8,6 +8,7 @@ MySQL. O banco fica local na máquina Windows, separado dos XMLs do SAAM.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from taxlink_nfse.parser import ParsedXmlDocument
+
+_logger = logging.getLogger(__name__)
 
 
 def utc_timestamp() -> str:
@@ -174,9 +177,12 @@ class SqliteRepository:
             event_code = document.codigo_evento or str(current["codigo_evento"] or "")
             situation = document.situacao or "NORMAL"
             # Reler o XML original após um cancelamento não pode apagar o evento
-            # já consolidado. Uma situação não normal tem precedência.
-            if str(current["situacao"] or "NORMAL") not in {"", "NORMAL"} and situation == "NORMAL":
-                situation = str(current["situacao"])
+            # já consolidado. O cStat normal da nota pode ser "100"/"101", por
+            # isso a decisão usa os estados produzidos por eventos, não apenas
+            # a palavra NORMAL recebida do parser.
+            current_situation = str(current["situacao"] or "NORMAL")
+            if current_situation in {"CANCELADA", "SUBSTITUIDA", "EVENTO"}:
+                situation = current_situation
             values = {
                 "fornecedor": document.fornecedor or None,
                 "cnpj_fornecedor": document.cnpj_fornecedor or None,
@@ -192,6 +198,14 @@ class SqliteRepository:
             # Evita reenvio em cada varredura dos mesmos arquivos do SAAM.
             if self._same_document(current, values):
                 return "unchanged"
+            differing = [
+                key for key, value in values.items()
+                if not self._equal(current[key], value)
+            ]
+            _logger.debug(
+                "Nota %s atualizada — campos alterados: %s",
+                document.chave_acesso, differing,
+            )
             connection.execute(
                 """
                 UPDATE taxlink_nfse
@@ -253,6 +267,14 @@ class SqliteRepository:
             }
             if all(self._equal(current[key], value) for key, value in values.items()):
                 return "unchanged"
+            differing = [
+                key for key, value in values.items()
+                if not self._equal(current[key], value)
+            ]
+            _logger.debug(
+                "Evento %s reaplicado — campos alterados: %s",
+                document.chave_acesso, differing,
+            )
             connection.execute(
                 """
                 UPDATE taxlink_nfse
@@ -339,6 +361,24 @@ class SqliteRepository:
                  WHERE enviado_mysql = 0 AND id IN ({placeholders})
                 """,
                 (now, now, *unique_ids),
+            )
+            return cursor.rowcount
+
+    def mark_all_mysql_pending(self) -> int:
+        """Reabre todas as linhas já enviadas para uma sincronização completa.
+
+        O método existe para testes de recuperação, como após esvaziar
+        ``nf_importada`` manualmente. Pendências que já estavam em zero são
+        preservadas; o retorno informa quantas linhas passaram de 1 para 0.
+        """
+        with self.transaction(immediate=True) as connection:
+            cursor = connection.execute(
+                """
+                UPDATE taxlink_nfse
+                   SET enviado_mysql = 0,
+                       mysql_enviado_em = NULL
+                 WHERE enviado_mysql = 1
+                """
             )
             return cursor.rowcount
 

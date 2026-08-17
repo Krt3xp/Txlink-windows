@@ -102,6 +102,45 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(pending[0]["nf_detalhe"], "Serviço mensal de impressão")
             self.assertEqual(pending[0]["arquivo_xml"], NFSE_XML)
 
+    def test_rereading_invoice_with_cstat_does_not_erase_event(self) -> None:
+        """cStat 100 da nota não pode apagar cancelamento já consolidado."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = write_config(Path(temp_dir))
+            repository = SqliteRepository(config.pipeline.database_path)
+            repository.initialize()
+            invoice = replace(NfseXmlParser().parse(NFSE_XML), situacao="100")
+            event = NfseXmlParser().parse(CANCELLATION_XML)
+            repository.upsert_document(7, invoice)
+            repository.upsert_document(7, event)
+            repository.mark_mysql_sent([repository.pending_mysql()[0]["id"]])
+
+            self.assertEqual(repository.upsert_document(7, invoice), "unchanged")
+
+            self.assertEqual(repository.status()["pendentes"], 0)
+            with repository.connection() as connection:
+                row = connection.execute(
+                    "SELECT situacao, codigo_evento FROM taxlink_nfse"
+                ).fetchone()
+            self.assertEqual(row["situacao"], "CANCELADA")
+            self.assertEqual(row["codigo_evento"], "101101")
+
+    def test_marks_all_sent_rows_pending_for_full_resync(self) -> None:
+        """Reenvio total limpa a confirmação anterior sem remover as notas."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = write_config(Path(temp_dir))
+            repository = SqliteRepository(config.pipeline.database_path)
+            repository.initialize()
+            repository.upsert_document(7, NfseXmlParser().parse(NFSE_XML))
+            row_id = repository.pending_mysql()[0]["id"]
+            repository.mark_mysql_sent([row_id])
+
+            requeued = repository.mark_all_mysql_pending()
+
+            self.assertEqual(requeued, 1)
+            self.assertEqual(repository.status()["total"], 1)
+            self.assertEqual(repository.status()["pendentes"], 1)
+            self.assertIsNone(repository.status()["ultimo_envio_mysql"])
+
 
 if __name__ == "__main__":
     unittest.main()

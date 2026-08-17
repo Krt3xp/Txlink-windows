@@ -65,7 +65,9 @@ class XmlDirectoryImporter:
         result = ImportResult(directory=str(directory))
         if not directory.is_dir():
             result.directory_available = False
-            self.logger.warning("Diretorio de XML ainda nao esta disponivel: %s", directory)
+            result.failed = 1
+            result.errors.append(f"Diretório de XML indisponível: {directory}")
+            self.logger.debug("Diretorio de XML indisponivel: %s", directory)
             return result
 
         # rglob permite a estrutura SAAM CNPJ\Ano\Mês sem fixar nomes de ano ou
@@ -118,8 +120,6 @@ class XmlDirectoryImporter:
         ]
         if len(path_matches) == 1:
             return path_matches[0]
-        if len(self.units) == 1:
-            return self.units[0]
         if taker_tax_id:
             raise ValueError(f"Nenhuma unidade configurada para o tomador {taker_tax_id}.")
         raise ValueError(

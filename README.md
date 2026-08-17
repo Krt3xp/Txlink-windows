@@ -38,7 +38,7 @@ A duplicidade é controlada no SQLite pela combinação
 | `instance_lock.py` | Impede duas instâncias usando o mesmo SQLite. |
 | `logging_setup.py` | Grava logs rotativos do processo. |
 | `scripts/monitor.ps1` | Exibe indicadores sem alterar dados. |
-| `scripts/install-task.ps1` | Instala a execução contínua no Windows. |
+| `scripts/install-task.ps1` | Instala a execução diária no Windows. |
 
 ### Estado da sincronização
 
@@ -58,6 +58,20 @@ executa a atualização. Isso mantém o fluxo idempotente e seguro para repetiç
 `mysql_enviado_em` é um campo operacional do SQLite utilizado pelo monitor para
 mostrar o horário do último COMMIT confirmado. Ele não é enviado à tabela
 `nf_importada`.
+
+### Reenvio completo para testes ou recuperação
+
+Se `nf_importada` for esvaziada manualmente, o SQLite continuará considerando
+as notas sincronizadas. Para reconstruir o MySQL sem editar o SQLite pelo DB
+Browser, feche qualquer programa que esteja com o banco aberto e execute:
+
+```powershell
+taxlink-nfse --config config.toml resync-mysql
+```
+
+O comando altera as linhas enviadas para `enviado_mysql = 0` e tenta reenviá-las
+na mesma execução. Se o MySQL estiver indisponível, elas permanecerão pendentes
+para uma tentativa posterior com `sync-mysql`.
 
 ## Requisitos
 
@@ -183,6 +197,7 @@ Para testar as etapas separadamente:
 ```powershell
 taxlink-nfse --config config.toml import-xml
 taxlink-nfse --config config.toml sync-mysql
+taxlink-nfse --config config.toml resync-mysql
 ```
 
 Validação básica no MySQL:
@@ -223,12 +238,17 @@ Para gerar o executável e instalar a tarefa agendada:
 ```powershell
 python -m pip install -r requirements.txt
 .\scripts\build.ps1
-.\scripts\install-task.ps1 -StartNow -Force
+.\scripts\install-task.ps1 -DailyAt "02:00" -StartNow -Force
 ```
 
-A tarefa criada pelo script atual é iniciada no login do usuário Windows. Em um
-servidor sem login interativo, o gatilho deve ser adaptado para a inicialização
-do sistema ou o executável deve ser instalado como serviço.
+A tarefa executa o comando `once` diariamente no horário local informado em
+`-DailyAt`, no formato `HH:mm`. O horário padrão é `02:00`; `-StartNow` também
+executa uma rodada imediatamente após a instalação e pode ser omitido. Como a
+tarefa usa uma conta interativa, o usuário que a instalou precisa estar conectado
+ao Windows no momento da execução.
+
+`pipeline.scan_interval_seconds` é usado somente pelo comando contínuo `run` e
+não interfere na tarefa diária.
 
 ## Monitor PowerShell
 
@@ -258,6 +278,7 @@ convertidos para o fuso horário local do Windows na exibição.
 taxlink-nfse --config config.toml init-db
 taxlink-nfse --config config.toml import-xml
 taxlink-nfse --config config.toml sync-mysql
+taxlink-nfse --config config.toml resync-mysql
 taxlink-nfse --config config.toml once
 taxlink-nfse --config config.toml run
 taxlink-nfse --config config.toml status
@@ -269,6 +290,7 @@ taxlink-nfse --config config.toml doctor
 | `init-db` | Cria ou atualiza a estrutura do SQLite. |
 | `import-xml` | Importa os XMLs para o SQLite. |
 | `sync-mysql` | Envia ao MySQL os registros com `enviado_mysql = 0`. |
+| `resync-mysql` | Marca todas as notas como pendentes e as reenvia ao MySQL. |
 | `once` | Executa uma importação e uma sincronização. |
 | `run` | Mantém o fluxo em execução contínua. |
 | `status` | Exibe a situação dos registros locais. |

@@ -1,0 +1,26 @@
+[pipeline]
+# Banco separado: este teste não altera data/taxlink-nfse.sqlite3.
+database_path = "data/taxlink-teste.sqlite3"
+log_path = "logs/taxlink-teste.log"
+xml_directory = "xml"
+scan_interval_seconds = 60
+recursive = true
+
+[mysql]
+# Começa desabilitado para impedir envio acidental de documentos fictícios.
+enabled = false
+host = "127.0.0.1"
+port = 3306
+database = "work7078_cont_app"
+username = "gpuser"
+password_env = "TAXLINK_MYSQL_PASSWORD"
+table = "nf_importada"
+connect_timeout_seconds = 15
+batch_size = 100
+
+[[units]]
+code = "hugol-teste"
+system_unit_id = 1
+tax_id = "05029600000368"
+name = "HUGOL - TESTE MANUAL"
+enabled = true

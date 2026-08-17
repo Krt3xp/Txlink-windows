@@ -22,7 +22,11 @@ class DirectoryImporterTests(unittest.TestCase):
             config = write_config(root)
             config.pipeline.xml_directory.mkdir()
             (config.pipeline.xml_directory / "01-nota.XML").write_bytes(NFSE_XML)
-            (config.pipeline.xml_directory / "02-evento.xml").write_bytes(
+            # Evento sem tomador vai em subpasta com o code da unidade para
+            # que _resolve_unit o identifique pelo caminho.
+            event_dir = config.pipeline.xml_directory / "u1"
+            event_dir.mkdir()
+            (event_dir / "02-evento.xml").write_bytes(
                 CANCELLATION_XML
             )
             repository = SqliteRepository(config.pipeline.database_path)
@@ -39,8 +43,8 @@ class DirectoryImporterTests(unittest.TestCase):
             self.assertEqual(second.unchanged, 2)
             self.assertEqual(repository.pending_mysql()[0]["situacao"], "CANCELADA")
 
-    def test_missing_directory_is_non_fatal(self) -> None:
-        """Pasta ausente gera aviso/contador, mas não derruba o serviço."""
+    def test_missing_directory_counts_as_failure(self) -> None:
+        """Pasta ausente é contabilizada como falha para sinalizar o task scheduler."""
         with tempfile.TemporaryDirectory() as temp_dir:
             config = write_config(Path(temp_dir))
             repository = SqliteRepository(config.pipeline.database_path)
@@ -51,7 +55,8 @@ class DirectoryImporterTests(unittest.TestCase):
             ).import_all()
 
             self.assertFalse(result.directory_available)
-            self.assertEqual(result.failed, 0)
+            self.assertEqual(result.failed, 1)
+            self.assertTrue(len(result.errors) > 0)
 
     def test_resolves_event_unit_from_cnpj_year_month_path(self) -> None:
         """Evento sem tomador usa o CNPJ da hierarquia CNPJ/Ano/Mês."""
@@ -85,6 +90,27 @@ class DirectoryImporterTests(unittest.TestCase):
             self.assertEqual(result.inserted, 1)
             self.assertEqual(result.events, 1)
             self.assertEqual(repository.pending_mysql()[0]["system_unit_id"], 7)
+
+    def test_rejects_unknown_cnpj_even_with_single_unit(self) -> None:
+        """CNPJ de tomador que não pertence à unidade deve ir para erros."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = write_config(root)
+            config.pipeline.xml_directory.mkdir()
+            # XML com CNPJ diferente do configurado (99999999999999 vs 05029600000368)
+            wrong_cnpj_xml = NFSE_XML.replace(
+                b"05029600000368", b"99999999999999"
+            )
+            (config.pipeline.xml_directory / "nota.xml").write_bytes(wrong_cnpj_xml)
+            repository = SqliteRepository(config.pipeline.database_path)
+            repository.initialize()
+
+            result = XmlDirectoryImporter(
+                config.pipeline, config.units, repository
+            ).import_all()
+
+            self.assertEqual(result.failed, 1)
+            self.assertEqual(result.inserted, 0)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ from taxlink_nfse.logging_setup import configure_logging
 from taxlink_nfse.mysql_delivery import MysqlDeliveryService
 from taxlink_nfse.storage import SqliteRepository
 
+logger = logging.getLogger(__name__)
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Define os comandos administrativos e operacionais do TxLink."""
@@ -38,6 +40,10 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("init-db", help="Cria a tabela SQLite")
     commands.add_parser("import-xml", help="Importa/atualiza os XMLs do diretorio")
     commands.add_parser("sync-mysql", help="Envia as linhas pendentes ao MySQL")
+    commands.add_parser(
+        "resync-mysql",
+        help="Marca todas as notas como pendentes e reenvia ao MySQL",
+    )
     commands.add_parser("once", help="Executa diretorio -> SQLite -> MySQL uma vez")
     commands.add_parser("run", help="Executa o fluxo continuamente")
     commands.add_parser("status", help="Exibe totais e pendencias do SQLite")
@@ -86,6 +92,22 @@ def run(argv: list[str] | None = None) -> int:
                 result = _sync_mysql(config, repository)
                 print(json.dumps(result.as_dict(), ensure_ascii=False))
                 return 0
+            if args.command == "resync-mysql":
+                if not config.mysql.enabled:
+                    raise RuntimeError(
+                        "resync-mysql requer mysql.enabled = true no config.toml"
+                    )
+                requeued = repository.mark_all_mysql_pending()
+                # Se a conexão falhar daqui em diante, as linhas permanecem
+                # pendentes e poderão ser enviadas com sync-mysql mais tarde.
+                result = _sync_mysql(config, repository)
+                print(
+                    json.dumps(
+                        {"requeued": requeued, "mysql": result.as_dict()},
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
             if args.command == "once":
                 result, failed = _run_cycle(config, repository)
                 print(json.dumps(result, ensure_ascii=False))
@@ -121,16 +143,54 @@ def _run_cycle(
     """Executa uma rodada completa e reúne os resultados para log/terminal."""
     imported = _import_xml(config, repository)
     delivered = _sync_mysql(config, repository)
-    return {"xml": imported.as_dict(), "mysql": delivered.as_dict()}, bool(imported.failed)
+    result = {"xml": imported.as_dict(), "mysql": delivered.as_dict()}
+    failed = bool(imported.failed)
+    if failed:
+        logger.warning(
+            "Ciclo com falhas: %d erros, %d importados, %d enviados",
+            imported.failed, imported.inserted + imported.updated, delivered.sent,
+        )
+    else:
+        logger.info(
+            "Ciclo concluido: %d importados, %d inalterados, %d enviados ao MySQL",
+            imported.inserted + imported.updated,
+            imported.unchanged,
+            delivered.sent,
+        )
+    return result, failed
 
 
 def _run_forever(config: AppConfig, repository: SqliteRepository) -> None:
     """Mantém o robô ativo, repetindo ciclos no intervalo configurado."""
-    logger = logging.getLogger(__name__)
+    dir_was_available = True
+    dir_unavail_last_logged = 0.0
     while True:
         try:
             result, _ = _run_cycle(config, repository)
-            logger.info("Ciclo concluido: %s", result)
+            xml_result = result.get("xml", {})
+            dir_available = xml_result.get("directory_available", True)
+            now = time.monotonic()
+            if not dir_available and dir_was_available:
+                # Transição disponível → indisponível: log imediato.
+                logger.warning(
+                    "Diretorio de XML ficou indisponivel: %s",
+                    xml_result.get("directory", "?"),
+                )
+                dir_unavail_last_logged = now
+            elif not dir_available and (now - dir_unavail_last_logged) >= 3600:
+                # Ainda indisponível: repetir aviso no máximo a cada hora.
+                logger.warning(
+                    "Diretorio de XML continua indisponivel: %s",
+                    xml_result.get("directory", "?"),
+                )
+                dir_unavail_last_logged = now
+            elif dir_available and not dir_was_available:
+                # Transição indisponível → disponível: log imediato.
+                logger.info(
+                    "Diretorio de XML voltou a ficar disponivel: %s",
+                    xml_result.get("directory", "?"),
+                )
+            dir_was_available = dir_available
         except Exception:
             logger.exception("Falha no ciclo do TaxLink")
         # Mesmo quando um ciclo falha, o processo permanece vivo e tenta outra
@@ -150,12 +210,40 @@ def _doctor(config: AppConfig, repository: SqliteRepository) -> int:
     if config.pipeline.xml_directory.is_dir():
         print(f"OK diretorio XML: {config.pipeline.xml_directory}")
     else:
-        print(f"AVISO diretorio XML indisponivel: {config.pipeline.xml_directory}")
+        failures.append(f"diretorio XML indisponivel: {config.pipeline.xml_directory}")
 
     if config.mysql.enabled and os.environ.get(config.mysql.password_env) is None:
         failures.append(f"variavel de senha MySQL ausente: {config.mysql.password_env}")
     elif config.mysql.enabled:
         print(f"OK configuracao MySQL: {config.mysql.database}.{config.mysql.table}")
+        try:
+            import pymysql
+            password = os.environ.get(config.mysql.password_env)
+            conn = pymysql.connect(
+                host=config.mysql.host,
+                port=config.mysql.port,
+                user=config.mysql.username,
+                password=password,
+                database=config.mysql.database,
+                charset="utf8mb4",
+                connect_timeout=config.mysql.connect_timeout_seconds,
+            )
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT 1")
+                print(f"OK conexao MySQL: {config.mysql.host}:{config.mysql.port}")
+                with conn.cursor() as cursor:
+                    cursor.execute("SHOW TABLES LIKE %s", (config.mysql.table,))
+                    if cursor.fetchone():
+                        print(f"OK tabela MySQL: {config.mysql.table}")
+                    else:
+                        failures.append(
+                            f"tabela MySQL nao encontrada: {config.mysql.table}"
+                        )
+            finally:
+                conn.close()
+        except Exception as exc:
+            failures.append(f"conexao MySQL falhou: {exc}")
     else:
         print("AVISO envio MySQL desabilitado na configuracao")
 
