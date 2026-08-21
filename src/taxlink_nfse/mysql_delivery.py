@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable
 
-from taxlink_nfse.config import MysqlConfig, UnitConfig, format_cnpj
+from taxlink_nfse.config import MysqlConfig
 from taxlink_nfse.storage import SqliteRepository
 
 
@@ -37,16 +37,12 @@ class MysqlDeliveryService:
     def __init__(
         self,
         config: MysqlConfig,
-        units: tuple[UnitConfig, ...],
         repository: SqliteRepository,
         connector: Callable[[], Any] | None = None,
     ):
         """Prepara o serviço e permite injetar uma conexão falsa nos testes."""
         self.config = config
         self.repository = repository
-        # O CNPJ da unidade enviado ao MySQL vem da configuração associada ao
-        # system_unit_id gravado na linha do SQLite.
-        self.units_by_id = {unit.system_unit_id: unit for unit in units}
         self._connector = connector or self._connect
         self._execution_lock = threading.Lock()
         self.logger = logging.getLogger(__name__)
@@ -63,9 +59,9 @@ class MysqlDeliveryService:
             return MysqlDeliveryResult(False, 0, int(status["pendentes"]))
 
         # Lotes limitam memória, tamanho da transação e tempo de retenção de lock.
-        rows = self.repository.deliverable_mysql(self.config.batch_size)
+        rows = self.repository.pending_mysql(self.config.batch_size)
         if not rows:
-            return MysqlDeliveryResult(True, 0, int(status["pendentes"]))
+            return MysqlDeliveryResult(True, 0, 0)
 
         connection = self._connector()
         sent = 0
@@ -88,7 +84,7 @@ class MysqlDeliveryService:
                 # continuará pendente. O reenvio é seguro graças ao UPSERT.
                 self.repository.mark_mysql_sent(ids)
                 sent += len(ids)
-                rows = self.repository.deliverable_mysql(self.config.batch_size)
+                rows = self.repository.pending_mysql(self.config.batch_size)
         finally:
             connection.close()
 
@@ -141,9 +137,8 @@ class MysqlDeliveryService:
                 nf_chave_acesso,
                 nf_cod_evento,
                 nf_xml,
-                nota_fiscal_id,
-                system_unit_id
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                nota_fiscal_id
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 nf_unidade_cnpj = VALUES(nf_unidade_cnpj),
                 nf_fornecedor_cnpj = VALUES(nf_fornecedor_cnpj),
@@ -154,20 +149,18 @@ class MysqlDeliveryService:
                 nf_valor = VALUES(nf_valor),
                 nf_cod_evento = VALUES(nf_cod_evento),
                 nf_xml = VALUES(nf_xml),
-                nota_fiscal_id = COALESCE(VALUES(nota_fiscal_id), nota_fiscal_id),
-                system_unit_id = VALUES(system_unit_id)
+                nota_fiscal_id = COALESCE(VALUES(nota_fiscal_id), nota_fiscal_id)
         """
 
     def _mysql_values(self, row: dict[str, Any]) -> tuple[Any, ...]:
         """Converte uma linha SQLite para a mesma ordem das colunas do UPSERT."""
-        system_unit_id = int(row["system_unit_id"])
-        unit = self.units_by_id.get(system_unit_id)
         xml = row["arquivo_xml"]
         if isinstance(xml, memoryview):
             xml = xml.tobytes()
+
         return (
-            format_cnpj(unit.tax_id) if unit is not None else None,
-            format_cnpj(row["cnpj_fornecedor"]) or None,
+            _format_cnpj(row["cnpj_unidade"]),
+            _format_cnpj(row["cnpj_fornecedor"]),
             # Nome/razão social extraído de xNome no XML.
             row["fornecedor"],
             # Descrição do serviço extraída principalmente de xDescServ.
@@ -179,8 +172,22 @@ class MysqlDeliveryService:
             row["codigo_evento"],
             _xml_text(bytes(xml)) if xml is not None else None,
             row["nota_fiscal_id"],
-            system_unit_id,
         )
+
+
+def _format_cnpj(value: Any) -> str | None:
+    """Formata CNPJ/CPF conhecidos e preserva outros valores como recebidos."""
+    if value in (None, ""):
+        return None
+    digits = re.sub(r"\D", "", str(value))
+    if len(digits) == 14:
+        return (
+            f"{digits[:2]}.{digits[2:5]}.{digits[5:8]}/"
+            f"{digits[8:12]}-{digits[12:]}"
+        )
+    if len(digits) == 11:
+        return f"{digits[:3]}.{digits[3:6]}.{digits[6:9]}-{digits[9:]}"
+    return str(value)
 
 
 def _mysql_datetime(value: Any) -> str | None:

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from taxlink_nfse.mysql_delivery import MysqlDeliveryService
+from taxlink_nfse.mysql_delivery import MysqlDeliveryService, _format_cnpj
 from taxlink_nfse.parser import NfseXmlParser
 from taxlink_nfse.storage import SqliteRepository
 from tests.helpers import CANCELLATION_XML, NFSE_XML, write_config
@@ -65,17 +65,23 @@ class FakeConnection:
 class MysqlDeliveryTests(unittest.TestCase):
     """Protege UPSERT, mapeamento de campos e recuperação de falhas."""
 
+    def test_formats_cnpj_cpf_and_preserves_other_values(self) -> None:
+        """Aplica máscara somente a documentos com 14 ou 11 dígitos."""
+        self.assertEqual(_format_cnpj("05029600000368"), "05.029.600/0003-68")
+        self.assertEqual(_format_cnpj("12345678901"), "123.456.789-01")
+        self.assertEqual(_format_cnpj("12345"), "12345")
+
     def test_upserts_nf_importada_and_marks_sqlite_after_commit(self) -> None:
         """A linha só pode ser marcada como enviada depois do COMMIT."""
         with tempfile.TemporaryDirectory() as temp_dir:
             config = write_config(Path(temp_dir), mysql_enabled=True)
             repository = SqliteRepository(config.pipeline.database_path)
             repository.initialize()
-            repository.upsert_document(7, NfseXmlParser().parse(NFSE_XML))
+            repository.upsert_document(NfseXmlParser().parse(NFSE_XML))
             fake = FakeConnection()
 
             result = MysqlDeliveryService(
-                config.mysql, config.units, repository, connector=lambda: fake
+                config.mysql, repository, connector=lambda: fake
             ).send_pending()
 
             self.assertEqual(result.sent, 1)
@@ -92,7 +98,7 @@ class MysqlDeliveryTests(unittest.TestCase):
                 fake.values[0][7],
                 "330455705029600000368000000000000000000000001",
             )
-            self.assertEqual(fake.values[0][11], 7)
+            self.assertEqual(len(fake.values[0]), 11)
             self.assertEqual(fake.commits, 1)
             self.assertEqual(repository.status()["pendentes"], 0)
 
@@ -102,12 +108,12 @@ class MysqlDeliveryTests(unittest.TestCase):
             config = write_config(Path(temp_dir), mysql_enabled=True)
             repository = SqliteRepository(config.pipeline.database_path)
             repository.initialize()
-            repository.upsert_document(7, NfseXmlParser().parse(NFSE_XML))
+            repository.upsert_document(NfseXmlParser().parse(NFSE_XML))
             fake = FakeConnection(fail=True)
 
             with self.assertRaisesRegex(RuntimeError, "indisponivel"):
                 MysqlDeliveryService(
-                    config.mysql, config.units, repository, connector=lambda: fake
+                    config.mysql, repository, connector=lambda: fake
                 ).send_pending()
 
             self.assertEqual(fake.rollbacks, 1)

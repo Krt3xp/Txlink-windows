@@ -20,7 +20,7 @@ batch_size = 100
 
 [[units]]
 code = "hugol-teste"
-system_unit_id = 1
 tax_id = "05029600000368"
 name = "HUGOL - TESTE MANUAL"
 enabled = true
+start_year = 2026

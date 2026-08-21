@@ -9,6 +9,20 @@ xml_directory = 'C:\SAAM\XML\XML NFSE'
 scan_interval_seconds = 60
 recursive = true
 
+[pdf_routing]
+# Habilite para ler PDFs da árvore CNPJ\Ano\Mes do SAM. O CNPJ da pasta é a
+# fonte da unidade; qualquer CNPJ escrito dentro do PDF é ignorado.
+# A raiz de destino deve conter a pasta AGIR (por exemplo, 'X:\').
+enabled = false
+source_directory = 'C:\SAAM\sam'
+destination_root = 'X:\'
+# Documentos sem CNPJ conhecido ou ilegíveis são movidos para subpastas daqui.
+errors_directory = 'C:\SAAM\sam\erros'
+recursive = true
+# rename preserva ambos os arquivos; também são aceitos overwrite e skip.
+duplicate_strategy = "rename"
+target_subdirectory = "02.01. SERVICOS CONTRATADOS"
+
 [mysql]
 # Habilite depois de validar host, usuario, tabela e variavel da senha.
 enabled = false
@@ -22,12 +36,16 @@ table = "nf_importada"
 connect_timeout_seconds = 15
 batch_size = 100
 
-# O CNPJ do tomador define o system_unit_id de cada XML. Para eventos sem CNPJ,
-# use uma subpasta com o CNPJ, code ou system_unit_id da unidade. O formato
-# esperado no SAAM e: CNPJ DA UNIDADE\Ano\Mes\arquivo.xml.
+# O CNPJ do tomador identifica a unidade de cada XML. Para eventos sem CNPJ,
+# use uma subpasta com o CNPJ ou code da unidade. Para PDFs, a pasta CNPJ é
+# sempre a fonte da unidade. O formato esperado é CNPJ\Ano\Mes\arquivo.
 [[units]]
 code = "hugol"
-system_unit_id = 2
 tax_id = "05.029.600/0003-68"
 name = "HUGOL"
+# Nome exato da pasta abaixo de Empresas. Se omitido, usa o campo name.
+destination_name = "AGIR 03 - HUGOL 05.029.600 0003-68 - 333"
 enabled = true
+# Opcional por unidade. Sem este campo, a unidade habilitada e ignorada. Entre
+# os anos elegiveis, percorre somente os dois mais recentes.
+start_year = 2026

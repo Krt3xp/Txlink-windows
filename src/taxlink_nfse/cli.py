@@ -19,6 +19,7 @@ from taxlink_nfse.directory_importer import XmlDirectoryImporter
 from taxlink_nfse.instance_lock import AlreadyRunningError, InstanceLock
 from taxlink_nfse.logging_setup import configure_logging
 from taxlink_nfse.mysql_delivery import MysqlDeliveryService
+from taxlink_nfse.pdf_router import PdfDirectoryRouter
 from taxlink_nfse.storage import SqliteRepository
 
 logger = logging.getLogger(__name__)
@@ -28,7 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Define os comandos administrativos e operacionais do TxLink."""
     parser = argparse.ArgumentParser(
         prog="taxlink-nfse",
-        description="Importa XMLs NFS-e para SQLite e os entrega ao MySQL",
+        description="Importa XMLs NFS-e e roteia PDFs fiscais por empresa/competencia",
     )
     parser.add_argument(
         "--config",
@@ -39,12 +40,15 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init-db", help="Cria a tabela SQLite")
     commands.add_parser("import-xml", help="Importa/atualiza os XMLs do diretorio")
+    commands.add_parser("route-pdf", help="Copia PDFs do SAM para empresa/competencia")
     commands.add_parser("sync-mysql", help="Envia as linhas pendentes ao MySQL")
     commands.add_parser(
         "resync-mysql",
         help="Marca todas as notas como pendentes e reenvia ao MySQL",
     )
-    commands.add_parser("once", help="Executa diretorio -> SQLite -> MySQL uma vez")
+    commands.add_parser(
+        "once", help="Roteia PDFs, importa XMLs e envia ao MySQL uma vez"
+    )
     commands.add_parser("run", help="Executa o fluxo continuamente")
     commands.add_parser("status", help="Exibe totais e pendencias do SQLite")
     commands.add_parser("doctor", help="Valida configuracao, diretorio e SQLite")
@@ -66,6 +70,11 @@ def run(argv: list[str] | None = None) -> int:
     try:
         config = AppConfig.load(args.config)
         configure_logging(config.pipeline.log_path, args.verbose)
+        for unit in config.units:
+            if unit.enabled and unit.start_year is None:
+                logger.warning(
+                    "Unidade %s ignorada: start_year nao configurado.", unit.code
+                )
         repository = SqliteRepository(config.pipeline.database_path)
 
         # Estes comandos são somente administrativos e não precisam bloquear a
@@ -86,6 +95,10 @@ def run(argv: list[str] | None = None) -> int:
             repository.initialize()
             if args.command == "import-xml":
                 result = _import_xml(config, repository)
+                print(json.dumps(result.as_dict(), ensure_ascii=False))
+                return 1 if result.failed else 0
+            if args.command == "route-pdf":
+                result = _route_pdfs(config)
                 print(json.dumps(result.as_dict(), ensure_ascii=False))
                 return 1 if result.failed else 0
             if args.command == "sync-mysql":
@@ -134,26 +147,46 @@ def _import_xml(config: AppConfig, repository: SqliteRepository):
 
 def _sync_mysql(config: AppConfig, repository: SqliteRepository):
     """Executa apenas a etapa de envio das pendências SQLite -> MySQL."""
-    return MysqlDeliveryService(config.mysql, config.units, repository).send_pending()
+    return MysqlDeliveryService(config.mysql, repository).send_pending()
+
+
+def _route_pdfs(config: AppConfig):
+    """Executa a etapa SAM/PDF -> árvore contábil oficial."""
+    return PdfDirectoryRouter(config.pdf_routing, config.units).route_all()
 
 
 def _run_cycle(
     config: AppConfig, repository: SqliteRepository
 ) -> tuple[dict[str, object], bool]:
     """Executa uma rodada completa e reúne os resultados para log/terminal."""
+    routed = _route_pdfs(config)
     imported = _import_xml(config, repository)
     delivered = _sync_mysql(config, repository)
-    result = {"xml": imported.as_dict(), "mysql": delivered.as_dict()}
-    failed = bool(imported.failed)
+    result = {
+        "pdf": routed.as_dict(),
+        "xml": imported.as_dict(),
+        "mysql": delivered.as_dict(),
+    }
+    failed = bool(routed.failed or imported.failed)
     if failed:
         logger.warning(
-            "Ciclo com falhas: %d erros, %d importados, %d enviados",
-            imported.failed, imported.inserted + imported.updated, delivered.sent,
+            "Ciclo com falhas: %d erros PDF, %d erros XML, %d PDFs copiados, "
+            "%d XMLs importados, %d ja processados, %d enviados",
+            routed.failed,
+            imported.failed,
+            routed.copied,
+            imported.inserted + imported.updated,
+            imported.skipped,
+            delivered.sent,
         )
     else:
         logger.info(
-            "Ciclo concluido: %d importados, %d inalterados, %d enviados ao MySQL",
+            "Ciclo concluido: %d PDFs copiados, %d duplicados, %d XMLs importados, "
+            "%d ja processados, %d inalterados, %d enviados ao MySQL",
+            routed.copied,
+            routed.duplicates,
             imported.inserted + imported.updated,
+            imported.skipped,
             imported.unchanged,
             delivered.sent,
         )
@@ -211,6 +244,27 @@ def _doctor(config: AppConfig, repository: SqliteRepository) -> int:
         print(f"OK diretorio XML: {config.pipeline.xml_directory}")
     else:
         failures.append(f"diretorio XML indisponivel: {config.pipeline.xml_directory}")
+
+    if config.pdf_routing.enabled:
+        if config.pdf_routing.source_directory.is_dir():
+            print(f"OK diretorio PDF: {config.pdf_routing.source_directory}")
+        else:
+            failures.append(
+                f"diretorio PDF indisponivel: {config.pdf_routing.source_directory}"
+            )
+        if config.pdf_routing.destination_root.is_dir():
+            print(f"OK raiz de destino PDF: {config.pdf_routing.destination_root}")
+        else:
+            failures.append(
+                "raiz de destino PDF indisponivel: "
+                f"{config.pdf_routing.destination_root}"
+            )
+        try:
+            import pypdf  # noqa: F401
+        except ImportError:
+            failures.append("dependencia pypdf ausente")
+    else:
+        print("AVISO roteamento de PDF desabilitado na configuracao")
 
     if config.mysql.enabled and os.environ.get(config.mysql.password_env) is None:
         failures.append(f"variavel de senha MySQL ausente: {config.mysql.password_env}")

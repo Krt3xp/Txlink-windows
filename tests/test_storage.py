@@ -45,8 +45,36 @@ class StorageTests(unittest.TestCase):
                     row[1]
                     for row in connection.execute("PRAGMA table_info(taxlink_nfse)")
                 }
+                tables = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    )
+                }
             self.assertIn("mysql_enviado_em", columns)
             self.assertIn("nf_detalhe", columns)
+            self.assertIn("cnpj_unidade", columns)
+            self.assertNotIn("system_unit_id", columns)
+            self.assertIn("taxlink_xml_processado", tables)
+
+    def test_file_signature_is_atomic_with_document_upsert(self) -> None:
+        """Falha ao registrar arquivo também deve desfazer a inclusão da nota."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = write_config(Path(temp_dir))
+            repository = SqliteRepository(config.pipeline.database_path)
+            repository.initialize()
+            document = NfseXmlParser().parse(NFSE_XML)
+
+            with self.assertRaises(sqlite3.IntegrityError):
+                repository.upsert_document_for_file(
+                    document,
+                    "05029600000368/nota.xml",
+                    -1,
+                    123,
+                )
+
+            self.assertEqual(repository.status()["total"], 0)
+            self.assertEqual(repository.processed_xml_signatures(), {})
 
     def test_schema_and_upsert_are_idempotent(self) -> None:
         """Repetição igual não duplica; alteração reabre a sincronização."""
@@ -56,8 +84,8 @@ class StorageTests(unittest.TestCase):
             repository.initialize()
             document = NfseXmlParser().parse(NFSE_XML)
 
-            self.assertEqual(repository.upsert_document(7, document), "inserted")
-            self.assertEqual(repository.upsert_document(7, document), "unchanged")
+            self.assertEqual(repository.upsert_document(document), "inserted")
+            self.assertEqual(repository.upsert_document(document), "unchanged")
             self.assertEqual(repository.status()["total"], 1)
             self.assertEqual(repository.status()["pendentes"], 1)
             self.assertIsNone(repository.status()["ultimo_envio_mysql"])
@@ -66,7 +94,7 @@ class StorageTests(unittest.TestCase):
             repository.mark_mysql_sent([row_id])
             self.assertIsNotNone(repository.status()["ultimo_envio_mysql"])
             changed = replace(document, fornecedor="Fornecedor Atualizado")
-            self.assertEqual(repository.upsert_document(7, changed), "updated")
+            self.assertEqual(repository.upsert_document(changed), "updated")
             self.assertEqual(repository.status()["pendentes"], 1)
 
             with closing(sqlite3.connect(config.pipeline.database_path)) as connection:
@@ -76,11 +104,16 @@ class StorageTests(unittest.TestCase):
                 xml = connection.execute(
                     "SELECT arquivo_xml FROM taxlink_nfse"
                 ).fetchone()[0]
+                cnpj_unidade = connection.execute(
+                    "SELECT cnpj_unidade FROM taxlink_nfse"
+                ).fetchone()[0]
             self.assertIn("enviado_mysql", columns)
             self.assertIn("mysql_enviado_em", columns)
             self.assertIn("nf_detalhe", columns)
+            self.assertIn("cnpj_unidade", columns)
             self.assertIn("nota_fiscal_id", columns)
             self.assertEqual(xml, NFSE_XML)
+            self.assertEqual(cnpj_unidade, "05029600000368")
 
     def test_event_updates_existing_note_and_reopens_delivery(self) -> None:
         """Evento altera situação/código e preserva o XML original da nota."""
@@ -90,10 +123,10 @@ class StorageTests(unittest.TestCase):
             repository.initialize()
             invoice = NfseXmlParser().parse(NFSE_XML)
             event = NfseXmlParser().parse(CANCELLATION_XML)
-            repository.upsert_document(7, invoice)
+            repository.upsert_document(invoice)
             repository.mark_mysql_sent([repository.pending_mysql()[0]["id"]])
 
-            self.assertEqual(repository.upsert_document(7, event), "updated")
+            self.assertEqual(repository.upsert_document(event), "updated")
 
             pending = repository.pending_mysql()
             self.assertEqual(len(pending), 1)
@@ -110,11 +143,11 @@ class StorageTests(unittest.TestCase):
             repository.initialize()
             invoice = replace(NfseXmlParser().parse(NFSE_XML), situacao="100")
             event = NfseXmlParser().parse(CANCELLATION_XML)
-            repository.upsert_document(7, invoice)
-            repository.upsert_document(7, event)
+            repository.upsert_document(invoice)
+            repository.upsert_document(event)
             repository.mark_mysql_sent([repository.pending_mysql()[0]["id"]])
 
-            self.assertEqual(repository.upsert_document(7, invoice), "unchanged")
+            self.assertEqual(repository.upsert_document(invoice), "unchanged")
 
             self.assertEqual(repository.status()["pendentes"], 0)
             with repository.connection() as connection:
@@ -130,7 +163,7 @@ class StorageTests(unittest.TestCase):
             config = write_config(Path(temp_dir))
             repository = SqliteRepository(config.pipeline.database_path)
             repository.initialize()
-            repository.upsert_document(7, NfseXmlParser().parse(NFSE_XML))
+            repository.upsert_document(NfseXmlParser().parse(NFSE_XML))
             row_id = repository.pending_mysql()[0]["id"]
             repository.mark_mysql_sent([row_id])
 

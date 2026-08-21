@@ -16,6 +16,11 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(args.command, "resync-mysql")
 
+    def test_accepts_route_pdf_command(self) -> None:
+        args = build_parser().parse_args(["route-pdf"])
+
+        self.assertEqual(args.command, "route-pdf")
+
 
 if __name__ == "__main__":
     unittest.main()

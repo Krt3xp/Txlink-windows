@@ -23,7 +23,6 @@ CREATE TABLE IF NOT EXISTS nf_importada (
     contrato_id INT,
     nf_competencia DATE,
     nota_fiscal_id INT,
-    system_unit_id INT,
     PRIMARY KEY (id),
     UNIQUE KEY nf_chave_acesso (nf_chave_acesso)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_unicode_ci;

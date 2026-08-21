@@ -1,0 +1,29 @@
+[pipeline]
+database_path = "data/taxlink-nfse.sqlite3"
+log_path = "logs/taxlink-nfse.log"
+xml_directory = "C:/SAAM/XML/XML NFSE"
+scan_interval_seconds = 60
+recursive = true
+
+[mysql]
+enabled = true
+host = "127.0.0.1"
+port = 3306
+database = "work7078_cont_app"
+username = "gpuser"
+password_env = "TAXLINK_MYSQL_PASSWORD"
+table = "nf_importada"
+connect_timeout_seconds = 15
+batch_size = 100
+
+[[units]]
+code = "hugol"
+tax_id = "05.029.600/0003-68"
+name = "HUGOL - ASSOCIACAO DE GESTAO, INOVACAO E RESULTADOS EM SAUDE"
+enabled = true
+
+[[units]]
+code = "Teste outra unidade"
+tax_id = "05.029.600/0004-49"
+name = "UNIDADE TESTE"
+enabled = true

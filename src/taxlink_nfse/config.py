@@ -47,6 +47,18 @@ class PipelineConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class PdfRoutingConfig:
+    """Origem e regras para copiar PDFs do SAM à árvore contábil oficial."""
+    enabled: bool
+    source_directory: Path
+    destination_root: Path
+    errors_directory: Path
+    recursive: bool
+    duplicate_strategy: str
+    target_subdirectory: str
+
+
+@dataclass(frozen=True, slots=True)
 class MysqlConfig:
     """Dados não secretos necessários para conectar e enviar ao MySQL."""
     enabled: bool
@@ -73,31 +85,35 @@ class MysqlConfig:
 
 @dataclass(frozen=True, slots=True)
 class UnitConfig:
-    """Relaciona o CNPJ encontrado no XML ao ID da unidade no sistema destino."""
+    """Relaciona o CNPJ do XML ou da pasta PDF à unidade configurada."""
     code: str
-    system_unit_id: int
     tax_id: str
     name: str
     enabled: bool
+    start_year: int | None = None
+    destination_name: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "UnitConfig":
         """Converte e valida uma entrada ``[[units]]`` do TOML."""
         code = str(data.get("code", "")).strip()
-        system_unit_id = int(data.get("system_unit_id", 0))
+        name = str(data.get("name", code)).strip()
         unit = cls(
             code=code,
-            system_unit_id=system_unit_id,
             tax_id=normalize_tax_id(data.get("tax_id")),
-            name=str(data.get("name", code)).strip(),
+            name=name,
             enabled=bool(data.get("enabled", True)),
+            start_year=_optional_four_digit_year(data, "start_year", code),
+            destination_name=str(data.get("destination_name", name)).strip(),
         )
         if not unit.code:
             raise ValueError("Toda unidade requer um code estavel.")
-        if unit.system_unit_id <= 0:
-            raise ValueError(f"Unidade {unit.code} requer system_unit_id maior que zero.")
         if not unit.tax_id:
             raise ValueError(f"Unidade {unit.code} requer tax_id (CNPJ/CPF do tomador).")
+        _validate_directory_name(
+            unit.destination_name,
+            f"Unidade {unit.code}: destination_name",
+        )
         return unit
 
 
@@ -106,6 +122,7 @@ class AppConfig:
     """Configuração completa e imutável utilizada durante a execução."""
     source_path: Path
     pipeline: PipelineConfig
+    pdf_routing: PdfRoutingConfig
     mysql: MysqlConfig
     units: tuple[UnitConfig, ...]
 
@@ -122,6 +139,7 @@ class AppConfig:
         # aplicação sem reescrever database_path e log_path.
         base_dir = source_path.parent
         pipeline_raw = dict(raw.get("pipeline") or {})
+        pdf_raw = dict(raw.get("pdf_routing") or {})
         mysql_raw = dict(raw.get("mysql") or {})
         units_raw = raw.get("units") or []
         if not isinstance(units_raw, list) or not units_raw:
@@ -143,6 +161,44 @@ class AppConfig:
             ),
             recursive=bool(pipeline_raw.get("recursive", True)),
         )
+        pdf_source = _resolve_path(
+            base_dir, str(pdf_raw.get("source_directory", "sam"))
+        )
+        duplicate_strategy = str(
+            pdf_raw.get("duplicate_strategy", "rename")
+        ).strip().lower()
+        if duplicate_strategy not in {"rename", "overwrite", "skip"}:
+            raise ValueError(
+                "pdf_routing.duplicate_strategy deve ser rename, overwrite ou skip."
+            )
+        target_subdirectory = str(
+            pdf_raw.get(
+                "target_subdirectory", "02.01. SERVICOS CONTRATADOS"
+            )
+        ).strip()
+        _validate_directory_name(
+            target_subdirectory, "pdf_routing.target_subdirectory"
+        )
+        pdf_routing = PdfRoutingConfig(
+            enabled=bool(pdf_raw.get("enabled", False)),
+            source_directory=pdf_source,
+            destination_root=_resolve_path(
+                base_dir, str(pdf_raw.get("destination_root", "."))
+            ),
+            errors_directory=_resolve_path(
+                base_dir,
+                str(pdf_raw.get("errors_directory", pdf_source / "erros")),
+            ),
+            recursive=bool(pdf_raw.get("recursive", False)),
+            duplicate_strategy=duplicate_strategy,
+            target_subdirectory=target_subdirectory,
+        )
+        if pdf_routing.enabled and not str(
+            pdf_raw.get("destination_root", "")
+        ).strip():
+            raise ValueError(
+                "pdf_routing habilitado requer destination_root configurado."
+            )
         mysql = MysqlConfig(
             enabled=bool(mysql_raw.get("enabled", False)),
             host=str(mysql_raw.get("host", "127.0.0.1")).strip(),
@@ -162,17 +218,24 @@ class AppConfig:
 
         units = tuple(UnitConfig.from_dict(dict(item)) for item in units_raw)
         codes = [unit.code.lower() for unit in units]
-        ids = [unit.system_unit_id for unit in units]
         tax_ids = [unit.tax_id for unit in units if unit.enabled]
         if len(codes) != len(set(codes)):
             raise ValueError("Os codes das unidades devem ser unicos.")
-        if len(ids) != len(set(ids)):
-            raise ValueError("Os system_unit_id das unidades devem ser unicos.")
         if len(tax_ids) != len(set(tax_ids)):
             raise ValueError("Os tax_id das unidades habilitadas devem ser unicos.")
         if not any(unit.enabled for unit in units):
             raise ValueError("Ao menos uma unidade deve estar habilitada.")
-        return cls(source_path=source_path, pipeline=pipeline, mysql=mysql, units=units)
+        if not any(unit.enabled and unit.start_year is not None for unit in units):
+            raise ValueError(
+                "Nenhuma unidade habilitada possui start_year configurado."
+            )
+        return cls(
+            source_path=source_path,
+            pipeline=pipeline,
+            pdf_routing=pdf_routing,
+            mysql=mysql,
+            units=units,
+        )
 
 
 def _resolve_path(base_dir: Path, value: str) -> Path:
@@ -191,9 +254,31 @@ def _positive_int(data: dict[str, Any], key: str, default: int) -> int:
     return value
 
 
+def _optional_four_digit_year(
+    data: dict[str, Any], key: str, unit_code: str
+) -> int | None:
+    """Valida o ano inicial quando ele estiver presente na unidade."""
+    if key not in data:
+        return None
+    text = str(data[key]).strip()
+    if not re.fullmatch(r"[1-9]\d{3}", text):
+        raise ValueError(
+            f"Unidade {unit_code}: {key} deve conter um ano com exatamente 4 digitos."
+        )
+    return int(text)
+
+
 def _port(value: object, key: str) -> int:
     """Valida uma porta TCP dentro do intervalo permitido."""
     port = int(value)
     if not 1 <= port <= 65535:
         raise ValueError(f"{key} deve estar entre 1 e 65535.")
     return port
+
+
+def _validate_directory_name(value: str, key: str) -> None:
+    """Rejeita componentes que poderiam escapar da árvore de destino."""
+    if not value:
+        raise ValueError(f"{key} nao pode ficar vazio.")
+    if value in {".", ".."} or any(char in value for char in '<>:"/\\|?*'):
+        raise ValueError(f"{key} deve ser apenas um nome de pasta valido.")

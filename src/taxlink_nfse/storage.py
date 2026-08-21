@@ -1,6 +1,6 @@
 """Persistência e migração automática da tabela consolidada no SQLite.
 
-O SQLite é a fila durável do TxLink. Cada chave/unidade ocupa uma única linha;
+    O SQLite é a fila durável do TxLink. Cada chave ocupa uma única linha;
 ``enviado_mysql`` informa se o estado atual dessa linha já foi confirmado no
 MySQL. O banco fica local na máquina Windows, separado dos XMLs do SAAM.
 """
@@ -79,9 +79,9 @@ class SqliteRepository:
             """
             CREATE TABLE IF NOT EXISTS taxlink_nfse (
                 id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                system_unit_id   INTEGER       NOT NULL CHECK(system_unit_id > 0),
                 fornecedor       TEXT          DEFAULT NULL,
                 cnpj_fornecedor  TEXT          DEFAULT NULL,
+                cnpj_unidade     TEXT          DEFAULT NULL,
                 nf_detalhe       TEXT          DEFAULT NULL,
                 chave_acesso     TEXT          NOT NULL,
                 codigo_evento    TEXT          DEFAULT NULL,
@@ -100,11 +100,23 @@ class SqliteRepository:
             )
             """
         )
+        # Registro leve dos arquivos que já foram consolidados. Ele evita abrir
+        # e interpretar novamente XMLs imutáveis a cada ciclo, sem misturar esse
+        # controle com a fila de entrega ao MySQL.
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS taxlink_xml_processado (
+                caminho_relativo TEXT    PRIMARY KEY COLLATE NOCASE,
+                tamanho_bytes    INTEGER NOT NULL CHECK(tamanho_bytes >= 0),
+                modificado_ns    INTEGER NOT NULL CHECK(modificado_ns >= 0),
+                processado_em    TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
         indexes = {
-            "uk_taxlink_chave_unit": "chave_acesso, system_unit_id",
+            "uk_taxlink_chave": "chave_acesso",
             "idx_taxlink_situacao": "situacao",
             "idx_taxlink_emissao": "emissao",
-            "idx_taxlink_unit": "system_unit_id",
             "idx_taxlink_nsu": "nsu",
             "idx_taxlink_envio": "enviado_mysql, id",
         }
@@ -112,6 +124,12 @@ class SqliteRepository:
             str(row[1])
             for row in connection.execute("PRAGMA table_info(taxlink_nfse)")
         }
+        # O CNPJ da unidade substitui o identificador numérico antigo. Remover
+        # primeiro os índices que referenciam a coluna permite preservar a tabela.
+        if "system_unit_id" in columns:
+            connection.execute("DROP INDEX IF EXISTS uk_taxlink_chave_unit")
+            connection.execute("DROP INDEX IF EXISTS idx_taxlink_unit")
+            connection.execute("ALTER TABLE taxlink_nfse DROP COLUMN system_unit_id")
         # A coluna foi introduzida na versão Windows para alimentar o monitor.
         # Bancos copiados de versões anteriores são migrados automaticamente.
         if "mysql_enviado_em" not in columns:
@@ -132,46 +150,80 @@ class SqliteRepository:
             connection.execute(
                 "ALTER TABLE taxlink_nfse ADD COLUMN nf_detalhe TEXT DEFAULT NULL"
             )
+        # CNPJ do tomador extraído do XML e usado como unidade fiscal da nota.
+        if "cnpj_unidade" not in columns:
+            connection.execute(
+                "ALTER TABLE taxlink_nfse ADD COLUMN cnpj_unidade TEXT DEFAULT NULL"
+            )
         for name, indexed_columns in indexes.items():
-            unique = "UNIQUE " if name == "uk_taxlink_chave_unit" else ""
+            unique = "UNIQUE " if name == "uk_taxlink_chave" else ""
             connection.execute(
                 f"CREATE {unique}INDEX IF NOT EXISTS {name} "
                 f"ON taxlink_nfse({indexed_columns})"
             )
 
-    def upsert_document(
-        self, system_unit_id: int, document: ParsedXmlDocument
-    ) -> str:
+    def upsert_document(self, document: ParsedXmlDocument) -> str:
         """Direciona uma nota ou evento à regra de consolidação correspondente."""
-        if system_unit_id <= 0:
-            raise ValueError("system_unit_id deve ser maior que zero.")
         if document.is_event:
-            return self._apply_event(system_unit_id, document)
-        return self._upsert_invoice(system_unit_id, document)
+            return self._apply_event(document)
+        return self._upsert_invoice(document)
+
+    def upsert_document_for_file(
+        self,
+        document: ParsedXmlDocument,
+        relative_path: str,
+        size_bytes: int,
+        modified_ns: int,
+    ) -> str:
+        """Consolida o XML e registra sua assinatura no mesmo COMMIT SQLite."""
+        processed_file = (relative_path, int(size_bytes), int(modified_ns))
+        if document.is_event:
+            return self._apply_event(document, processed_file)
+        return self._upsert_invoice(document, processed_file)
+
+    def processed_xml_signatures(self) -> dict[str, tuple[int, int]]:
+        """Carrega as assinaturas usadas para ignorar XMLs já processados."""
+        with self.connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT caminho_relativo, tamanho_bytes, modificado_ns
+                  FROM taxlink_xml_processado
+                """
+            ).fetchall()
+        return {
+            str(row["caminho_relativo"]).casefold(): (
+                int(row["tamanho_bytes"]),
+                int(row["modificado_ns"]),
+            )
+            for row in rows
+        }
 
     def _upsert_invoice(
-        self, system_unit_id: int, document: ParsedXmlDocument
+        self,
+        document: ParsedXmlDocument,
+        processed_file: tuple[str, int, int] | None = None,
     ) -> str:
         """Insere nota nova ou atualiza somente quando seu conteúdo mudou."""
         now = utc_timestamp()
         with self.transaction(immediate=True) as connection:
             current = connection.execute(
-                "SELECT * FROM taxlink_nfse WHERE chave_acesso = ? AND system_unit_id = ?",
-                (document.chave_acesso, system_unit_id),
+                "SELECT * FROM taxlink_nfse WHERE chave_acesso = ?",
+                (document.chave_acesso,),
             ).fetchone()
             if current is None:
                 # Toda nota nova nasce pendente para o primeiro envio ao MySQL.
                 connection.execute(
                     """
                     INSERT INTO taxlink_nfse (
-                        system_unit_id, fornecedor, cnpj_fornecedor, nf_detalhe,
+                        fornecedor, cnpj_fornecedor, cnpj_unidade, nf_detalhe,
                         chave_acesso, codigo_evento, numero_nota, emissao,
                         valor_nfs, arquivo_xml, nsu, situacao, enviado_mysql,
                         importado_em, atualizado_em
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                     """,
-                    self._invoice_values(system_unit_id, document, now, now),
+                    self._invoice_values(document, now, now),
                 )
+                self._record_processed_xml(connection, processed_file, now)
                 return "inserted"
 
             event_code = document.codigo_evento or str(current["codigo_evento"] or "")
@@ -186,6 +238,7 @@ class SqliteRepository:
             values = {
                 "fornecedor": document.fornecedor or None,
                 "cnpj_fornecedor": document.cnpj_fornecedor or None,
+                "cnpj_unidade": document.unidade_cnpj or None,
                 "nf_detalhe": document.nf_detalhe or None,
                 "codigo_evento": event_code or None,
                 "numero_nota": document.numero_nota or None,
@@ -197,6 +250,7 @@ class SqliteRepository:
             }
             # Evita reenvio em cada varredura dos mesmos arquivos do SAAM.
             if self._same_document(current, values):
+                self._record_processed_xml(connection, processed_file, now)
                 return "unchanged"
             differing = [
                 key for key, value in values.items()
@@ -206,28 +260,32 @@ class SqliteRepository:
                 "Nota %s atualizada — campos alterados: %s",
                 document.chave_acesso, differing,
             )
-            connection.execute(
-                """
-                UPDATE taxlink_nfse
-                   SET fornecedor = ?, cnpj_fornecedor = ?, nf_detalhe = ?,
-                       codigo_evento = ?, numero_nota = ?, emissao = ?,
-                       valor_nfs = ?, arquivo_xml = ?, nsu = ?, situacao = ?,
-                       enviado_mysql = 0, atualizado_em = ?
-                 WHERE id = ?
-                """,
-                (*values.values(), now, int(current["id"])),
-            )
-            return "updated"
+            if not event_code or document.codigo_evento != str(current["codigo_evento"] or ""):
+                connection.execute(
+                    """
+                    UPDATE taxlink_nfse
+                    SET fornecedor = ?, cnpj_fornecedor = ?, cnpj_unidade = ?,
+                        nf_detalhe = ?, codigo_evento = ?, numero_nota = ?,
+                        emissao = ?, valor_nfs = ?, arquivo_xml = ?, nsu = ?,
+                        situacao = ?, enviado_mysql = 0, atualizado_em = ?
+                    WHERE id = ?
+                    """,
+                    (*values.values(), now, int(current["id"])),
+                )
+                self._record_processed_xml(connection, processed_file, now)
+                return "updated"
 
     def _apply_event(
-        self, system_unit_id: int, document: ParsedXmlDocument
+        self,
+        document: ParsedXmlDocument,
+        processed_file: tuple[str, int, int] | None = None,
     ) -> str:
         """Aplica um evento à mesma linha da nota e reabre sua sincronização."""
         now = utc_timestamp()
         with self.transaction(immediate=True) as connection:
             current = connection.execute(
-                "SELECT * FROM taxlink_nfse WHERE chave_acesso = ? AND system_unit_id = ?",
-                (document.chave_acesso, system_unit_id),
+                "SELECT * FROM taxlink_nfse WHERE chave_acesso = ?",
+                (document.chave_acesso,),
             ).fetchone()
             if current is None:
                 # Um evento pode chegar antes da nota. Criamos uma linha parcial
@@ -235,13 +293,13 @@ class SqliteRepository:
                 connection.execute(
                     """
                     INSERT INTO taxlink_nfse (
-                        system_unit_id, chave_acesso, codigo_evento, emissao,
+                        cnpj_unidade, chave_acesso, codigo_evento, emissao,
                         arquivo_xml, nsu, situacao, enviado_mysql,
                         importado_em, atualizado_em
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                     """,
                     (
-                        system_unit_id,
+                        document.unidade_cnpj or None,
                         document.chave_acesso,
                         document.codigo_evento or None,
                         document.emissao or None,
@@ -252,6 +310,7 @@ class SqliteRepository:
                         now,
                     ),
                 )
+                self._record_processed_xml(connection, processed_file, now)
                 return "inserted"
 
             code = document.codigo_evento or str(current["codigo_evento"] or "")
@@ -266,6 +325,7 @@ class SqliteRepository:
                 "arquivo_xml": xml,
             }
             if all(self._equal(current[key], value) for key, value in values.items()):
+                self._record_processed_xml(connection, processed_file, now)
                 return "unchanged"
             differing = [
                 key for key, value in values.items()
@@ -275,29 +335,54 @@ class SqliteRepository:
                 "Evento %s reaplicado — campos alterados: %s",
                 document.chave_acesso, differing,
             )
-            connection.execute(
-                """
-                UPDATE taxlink_nfse
-                   SET codigo_evento = ?, nsu = ?, situacao = ?, arquivo_xml = ?,
-                       enviado_mysql = 0, atualizado_em = ?
-                 WHERE id = ?
-                """,
-                (*values.values(), now, int(current["id"])),
-            )
-            return "updated"
+
+            if not code or document.codigo_evento != str(current["codigo_evento"] or ""):
+                connection.execute(
+                    """
+                    UPDATE taxlink_nfse
+                    SET codigo_evento = ?, nsu = ?, situacao = ?, arquivo_xml = ?,
+                        enviado_mysql = 0, atualizado_em = ?
+                    WHERE id = ?
+                    """,
+                    (*values.values(), now, int(current["id"])),
+                )
+                self._record_processed_xml(connection, processed_file, now)
+                return "updated"
+
+    @staticmethod
+    def _record_processed_xml(
+        connection: sqlite3.Connection,
+        processed_file: tuple[str, int, int] | None,
+        processed_at: str,
+    ) -> None:
+        """Grava a assinatura somente dentro da transação bem-sucedida da nota."""
+        if processed_file is None:
+            return
+        relative_path, size_bytes, modified_ns = processed_file
+        connection.execute(
+            """
+            INSERT INTO taxlink_xml_processado (
+                caminho_relativo, tamanho_bytes, modificado_ns, processado_em
+            ) VALUES (?, ?, ?, ?)
+            ON CONFLICT(caminho_relativo) DO UPDATE SET
+                tamanho_bytes = excluded.tamanho_bytes,
+                modificado_ns = excluded.modificado_ns,
+                processado_em = excluded.processado_em
+            """,
+            (relative_path, size_bytes, modified_ns, processed_at),
+        )
 
     @staticmethod
     def _invoice_values(
-        system_unit_id: int,
         document: ParsedXmlDocument,
         imported_at: str,
         updated_at: str,
     ) -> tuple[Any, ...]:
         """Mantém centralizada a ordem dos valores usados pelo INSERT SQLite."""
         return (
-            system_unit_id,
             document.fornecedor or None,
             document.cnpj_fornecedor or None,
+            document.unidade_cnpj or None,
             document.nf_detalhe or None,
             document.chave_acesso,
             document.codigo_evento or None,
@@ -339,6 +424,7 @@ class SqliteRepository:
                 SELECT *
                   FROM taxlink_nfse
                  WHERE enviado_mysql = 0
+                 AND numero_nota is not null
                  ORDER BY id
                  LIMIT ?
                 """,

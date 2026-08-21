@@ -43,7 +43,9 @@ CANCELLATION_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def write_config(root: Path, *, mysql_enabled: bool = False) -> AppConfig:
+def write_config(
+    root: Path, *, mysql_enabled: bool = False, start_year: int = 2026
+) -> AppConfig:
     """Cria um TOML temporário válido e devolve sua configuração carregada."""
     config_path = root / "config.toml"
     config_path.write_text(
@@ -66,10 +68,10 @@ batch_size = 2
 
 [[units]]
 code = "u1"
-system_unit_id = 7
 tax_id = "05.029.600/0003-68"
 name = "Unidade Teste"
 enabled = true
+start_year = {start_year}
 """.strip(),
         encoding="utf-8",
     )
