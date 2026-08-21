@@ -18,7 +18,8 @@ não faz parte desta versão.
    acesso, emissão, valor, evento e o conteúdo integral do arquivo.
 3. Insere ou atualiza os dados na tabela SQLite `taxlink_nfse`.
 4. Marca notas novas ou alteradas com `enviado_mysql = 0`.
-5. Envia os registros pendentes para `work7078_cont_app.nf_importada`.
+5. Envia apenas registros pendentes que já possuam número da nota para
+   `work7078_cont_app.nf_importada`.
 6. Depois do `COMMIT` no MySQL, marca o registro com `enviado_mysql = 1`.
 
 A duplicidade é controlada no SQLite pela combinação
@@ -55,6 +56,10 @@ atualizada e volta para `enviado_mysql = 0`. O envio continua usando
 `INSERT ... ON DUPLICATE KEY UPDATE`: se a chave já existir, o próprio MySQL
 executa a atualização. Isso mantém o fluxo idempotente e seguro para repetição.
 
+Se o evento chegar antes do XML principal, a linha parcial permanece no SQLite
+com `enviado_mysql = 0`, mas não é enviada. Quando a nota chegar e preencher
+`numero_nota`, a linha consolidada se torna elegível para a próxima sincronização.
+
 `mysql_enviado_em` é um campo operacional do SQLite utilizado pelo monitor para
 mostrar o horário do último COMMIT confirmado. Ele não é enviado à tabela
 `nf_importada`.
@@ -75,19 +80,30 @@ para uma tentativa posterior com `sync-mysql`.
 
 ## Requisitos
 
-- Windows;
-- Git;
-- Python 3.11 ou superior;
-- acesso ao servidor MySQL;
-- tabela `nf_importada` criada no banco `work7078_cont_app`;
-- permissão de leitura no diretório dos XMLs;
-- permissão de escrita nos diretórios `data` e `logs`.
+- Windows 10/11 ou Windows Server;
+- acesso de leitura ao diretório de XMLs do SAAM;
+- acesso ao MySQL e tabela `nf_importada`, quando o envio estiver habilitado;
+- uma conta do Windows com permissão para executar a tarefa agendada.
+
+Git e Python são necessários somente para desenvolvimento e geração de uma
+nova versão do instalador. Eles não são necessários na máquina de destino.
 
 ## Instalação em outra máquina ou servidor
 
-Antes da implantação, confirme que a versão atual foi commitada e enviada ao
-repositório remoto. Alterações existentes apenas na máquina de desenvolvimento
-não serão obtidas por um novo clone.
+1. Copie somente `TxLink-NFSe-Setup.exe` para a máquina.
+2. Abra o arquivo com dois cliques e autorize a elevação do Windows.
+3. Informe a pasta do SAAM, o horário diário, o MySQL e a unidade.
+4. Quando solicitado, informe a credencial da conta do Windows que executará
+   a tarefa mesmo sem uma sessão aberta.
+
+O assistente instala em `C:\TaxLink` por padrão, cria o `config.toml`, guarda a
+senha do MySQL fora desse arquivo, valida o ambiente e registra a tarefa diária.
+Se já existir uma configuração, ele pede confirmação e cria um backup antes de
+substituí-la. Git e Python não são necessários nesse procedimento.
+
+## Instalação manual para desenvolvimento
+
+Este roteiro é necessário somente para alterar ou depurar o código-fonte.
 
 ### 1. Clonar o projeto
 
@@ -231,21 +247,19 @@ taxlink-nfse --config config.toml run
 O comando repete a importação e a sincronização no intervalo definido por
 `pipeline.scan_interval_seconds`.
 
-## Executável e tarefa agendada do Windows
+## Gerar uma nova versão do instalador
 
-Para gerar o executável e instalar a tarefa agendada:
+Na máquina de desenvolvimento:
 
 ```powershell
 python -m pip install -r requirements.txt
-.\scripts\build.ps1
-.\scripts\install-task.ps1 -DailyAt "02:00" -StartNow -Force
+.\scripts\build-installer.ps1
 ```
 
-A tarefa executa o comando `once` diariamente no horário local informado em
-`-DailyAt`, no formato `HH:mm`. O horário padrão é `02:00`; `-StartNow` também
-executa uma rodada imediatamente após a instalação e pode ser omitido. Como a
-tarefa usa uma conta interativa, o usuário que a instalou precisa estar conectado
-ao Windows no momento da execução.
+O arquivo pronto será criado em `dist\TxLink-NFSe-Setup.exe`. Ele já incorpora os
+executáveis da aplicação, os scripts de administração, o DDL e a documentação.
+A tarefa usa `LogonType Password`: a credencial é solicitada durante a instalação
+e a execução funciona sem uma sessão aberta e com acesso à rede.
 
 `pipeline.scan_interval_seconds` é usado somente pelo comando contínuo `run` e
 não interfere na tarefa diária.
@@ -289,7 +303,7 @@ taxlink-nfse --config config.toml doctor
 | --- | --- |
 | `init-db` | Cria ou atualiza a estrutura do SQLite. |
 | `import-xml` | Importa os XMLs para o SQLite. |
-| `sync-mysql` | Envia ao MySQL os registros com `enviado_mysql = 0`. |
+| `sync-mysql` | Envia registros com `enviado_mysql = 0` e número da nota preenchido. |
 | `resync-mysql` | Marca todas as notas como pendentes e as reenvia ao MySQL. |
 | `once` | Executa uma importação e uma sincronização. |
 | `run` | Mantém o fluxo em execução contínua. |
@@ -342,6 +356,10 @@ WHERE fornecedor IS NOT NULL
 Em seguida, execute `taxlink-nfse --config config.toml sync-mysql`. O UPSERT
 preencherá `nf_fornecedor` nas notas existentes e o TxLink voltará a marcar os
 registros como enviados.
+
+Os campos `nf_unidade_cnpj` e `nf_fornecedor_cnpj` são enviados ao MySQL no
+formato `00.000.000/0000-00`. Internamente, a aplicação mantém somente os
+dígitos para identificar e comparar unidades sem depender de pontuação.
 
 O campo `taxlink_nfse.nf_detalhe` armazena a descrição do serviço. No leiaute
 nacional, o valor é extraído de `xDescServ`; layouts alternativos também podem

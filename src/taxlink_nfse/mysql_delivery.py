@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable
 
-from taxlink_nfse.config import MysqlConfig, UnitConfig
+from taxlink_nfse.config import MysqlConfig, UnitConfig, format_cnpj
 from taxlink_nfse.storage import SqliteRepository
 
 
@@ -63,9 +63,9 @@ class MysqlDeliveryService:
             return MysqlDeliveryResult(False, 0, int(status["pendentes"]))
 
         # Lotes limitam memória, tamanho da transação e tempo de retenção de lock.
-        rows = self.repository.pending_mysql(self.config.batch_size)
+        rows = self.repository.deliverable_mysql(self.config.batch_size)
         if not rows:
-            return MysqlDeliveryResult(True, 0, 0)
+            return MysqlDeliveryResult(True, 0, int(status["pendentes"]))
 
         connection = self._connector()
         sent = 0
@@ -88,7 +88,7 @@ class MysqlDeliveryService:
                 # continuará pendente. O reenvio é seguro graças ao UPSERT.
                 self.repository.mark_mysql_sent(ids)
                 sent += len(ids)
-                rows = self.repository.pending_mysql(self.config.batch_size)
+                rows = self.repository.deliverable_mysql(self.config.batch_size)
         finally:
             connection.close()
 
@@ -166,8 +166,8 @@ class MysqlDeliveryService:
         if isinstance(xml, memoryview):
             xml = xml.tobytes()
         return (
-            unit.tax_id if unit is not None else None,
-            row["cnpj_fornecedor"],
+            format_cnpj(unit.tax_id) if unit is not None else None,
+            format_cnpj(row["cnpj_fornecedor"]) or None,
             # Nome/razão social extraído de xNome no XML.
             row["fornecedor"],
             # Descrição do serviço extraída principalmente de xDescServ.

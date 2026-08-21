@@ -346,6 +346,29 @@ class SqliteRepository:
             ).fetchall()
             return [dict(row) for row in rows]
 
+    def deliverable_mysql(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Retorna pendências que já possuem a nota completa para envio.
+
+        Eventos recebidos antes da nota permanecem no SQLite com
+        ``enviado_mysql = 0``, mas não podem criar linhas incompletas no MySQL.
+        Quando o XML principal chegar, ``numero_nota`` será preenchido e a linha
+        passará a fazer parte deste lote automaticamente.
+        """
+        with self.connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT *
+                  FROM taxlink_nfse
+                 WHERE enviado_mysql = 0
+                   AND numero_nota IS NOT NULL
+                   AND TRIM(numero_nota) <> ''
+                 ORDER BY id
+                 LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     def mark_mysql_sent(self, ids: Iterable[int]) -> int:
         """Confirma localmente IDs enviados após o COMMIT do MySQL."""
         unique_ids = sorted({int(item) for item in ids})

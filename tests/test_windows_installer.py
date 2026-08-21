@@ -1,0 +1,84 @@
+"""Testes da validação e geração de configuração do instalador Windows."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from taxlink_nfse.config import AppConfig
+from taxlink_nfse.windows_installer import (
+    build_config,
+    doctor_failed_only_mysql,
+    validate_values,
+)
+
+
+class WindowsInstallerTests(unittest.TestCase):
+    """Garante que o Setup produza um config.toml aceito pela aplicação."""
+
+    def _raw(self, root: Path) -> dict[str, object]:
+        xml_directory = root / "XML NFSE"
+        xml_directory.mkdir()
+        return {
+            "install_directory": str(root / "TxLink"),
+            "xml_directory": str(xml_directory),
+            "daily_at": "02:30",
+            "install_task": True,
+            "mysql_enabled": True,
+            "mysql_host": "mysql.local",
+            "mysql_port": "3306",
+            "mysql_database": "work7078_cont_app",
+            "mysql_username": "taxlink",
+            "mysql_password": "segredo-nao-gravado",
+            "mysql_table": "nf_importada",
+            "unit_code": "hugol",
+            "system_unit_id": "7",
+            "unit_tax_id": "05.029.600/0003-68",
+            "unit_name": "HUGOL",
+        }
+
+    def test_builds_configuration_without_mysql_password(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            values = validate_values(self._raw(root))
+            install_directory = values.install_directory
+            install_directory.mkdir()
+            config_path = install_directory / "config.toml"
+            content = build_config(values)
+            config_path.write_text(content, encoding="utf-8")
+
+            loaded = AppConfig.load(config_path)
+
+            self.assertTrue(loaded.mysql.enabled)
+            self.assertEqual(loaded.mysql.host, "mysql.local")
+            self.assertEqual(loaded.units[0].tax_id, "05029600000368")
+            self.assertEqual(loaded.pipeline.xml_directory, root / "XML NFSE")
+            self.assertNotIn("segredo-nao-gravado", content)
+
+    def test_rejects_invalid_schedule(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            raw = self._raw(root)
+            raw["daily_at"] = "25:00"
+
+            with self.assertRaisesRegex(ValueError, "HH:mm"):
+                validate_values(raw)
+
+    def test_allows_scheduling_when_only_mysql_is_unavailable(self) -> None:
+        output = "\n".join(
+            (
+                "OK banco SQLite: C:\\TaxLink\\data\\taxlink-nfse.sqlite3",
+                "OK diretorio XML: C:\\SAAM\\XML",
+                "FALHA conexao MySQL falhou: servidor indisponivel",
+            )
+        )
+
+        self.assertTrue(doctor_failed_only_mysql(output))
+        self.assertFalse(
+            doctor_failed_only_mysql("FALHA diretorio XML indisponivel: Z:\\XML")
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

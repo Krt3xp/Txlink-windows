@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from taxlink_nfse.config import AppConfig
+from taxlink_nfse.config import AppConfig, format_cnpj
 from tests.helpers import write_config
 
 
@@ -24,6 +24,12 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.units[0].tax_id, "05029600000368")
             self.assertEqual(config.units[0].system_unit_id, 7)
             self.assertEqual(config.mysql.database, "work7078_cont_app")
+
+    def test_formats_cnpj_for_external_storage(self) -> None:
+        """CNPJ deve sair pontuado sem afetar identificadores não reconhecidos."""
+        self.assertEqual(format_cnpj("05029600000368"), "05.029.600/0003-68")
+        self.assertEqual(format_cnpj("05.029.600/0003-68"), "05.029.600/0003-68")
+        self.assertEqual(format_cnpj("ABC123"), "ABC123")
 
 if __name__ == "__main__":
     unittest.main()

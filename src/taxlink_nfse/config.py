@@ -25,6 +25,17 @@ def normalize_tax_id(value: object) -> str:
     return cleaned
 
 
+def format_cnpj(value: object) -> str:
+    """Formata um CNPJ normalizado sem alterar identificadores não reconhecidos."""
+    normalized = normalize_tax_id(value)
+    if normalized.isdigit() and len(normalized) == 14:
+        return (
+            f"{normalized[:2]}.{normalized[2:5]}.{normalized[5:8]}/"
+            f"{normalized[8:12]}-{normalized[12:]}"
+        )
+    return normalized
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineConfig:
     """Parâmetros do diretório de entrada, SQLite, log e periodicidade."""

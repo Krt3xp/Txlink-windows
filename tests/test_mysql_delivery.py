@@ -9,7 +9,7 @@ from pathlib import Path
 from taxlink_nfse.mysql_delivery import MysqlDeliveryService
 from taxlink_nfse.parser import NfseXmlParser
 from taxlink_nfse.storage import SqliteRepository
-from tests.helpers import NFSE_XML, write_config
+from tests.helpers import CANCELLATION_XML, NFSE_XML, write_config
 
 
 class FakeCursor:
@@ -84,7 +84,8 @@ class MysqlDeliveryTests(unittest.TestCase):
             self.assertIn("ON DUPLICATE KEY UPDATE", fake.sql)
             self.assertIn("nf_fornecedor = VALUES(nf_fornecedor)", fake.sql)
             self.assertIn("nf_detalhe = VALUES(nf_detalhe)", fake.sql)
-            self.assertEqual(fake.values[0][0], "05029600000368")
+            self.assertEqual(fake.values[0][0], "05.029.600/0003-68")
+            self.assertEqual(fake.values[0][1], "28.524.508/0001-08")
             self.assertEqual(fake.values[0][2], "Fornecedor Teste")
             self.assertEqual(fake.values[0][3], "Serviço mensal de impressão")
             self.assertEqual(
@@ -112,6 +113,39 @@ class MysqlDeliveryTests(unittest.TestCase):
             self.assertEqual(fake.rollbacks, 1)
             self.assertTrue(fake.closed)
             self.assertEqual(repository.status()["pendentes"], 1)
+
+    def test_waits_for_invoice_before_sending_an_early_event(self) -> None:
+        """Evento parcial só é enviado depois que a nota preencher seu número."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = write_config(Path(temp_dir), mysql_enabled=True)
+            repository = SqliteRepository(config.pipeline.database_path)
+            repository.initialize()
+            parser = NfseXmlParser()
+            repository.upsert_document(7, parser.parse(CANCELLATION_XML))
+
+            waiting = MysqlDeliveryService(
+                config.mysql,
+                config.units,
+                repository,
+                connector=lambda: self.fail("MySQL não deveria ser acessado"),
+            ).send_pending()
+
+            self.assertEqual(waiting.sent, 0)
+            self.assertEqual(waiting.pending, 1)
+            self.assertEqual(repository.status()["pendentes"], 1)
+            self.assertIsNone(repository.pending_mysql()[0]["numero_nota"])
+
+            repository.upsert_document(7, parser.parse(NFSE_XML))
+            fake = FakeConnection()
+            delivered = MysqlDeliveryService(
+                config.mysql, config.units, repository, connector=lambda: fake
+            ).send_pending()
+
+            self.assertEqual(delivered.sent, 1)
+            self.assertEqual(delivered.pending, 0)
+            self.assertEqual(fake.values[0][4], "12345")
+            self.assertEqual(fake.values[0][8], "101101")
+            self.assertEqual(repository.status()["pendentes"], 0)
 
 
 if __name__ == "__main__":
