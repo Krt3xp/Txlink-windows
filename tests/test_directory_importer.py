@@ -181,8 +181,8 @@ class DirectoryImporterTests(unittest.TestCase):
                 },
             )
 
-    def test_unit_without_start_year_is_skipped_without_blocking_others(self) -> None:
-        """Unidade incompleta não impede a varredura das unidades válidas."""
+    def test_unit_without_start_year_keeps_legacy_unrestricted_scan(self) -> None:
+        """Config antiga sem ano continua ativa e não perde XMLs."""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = write_config(root)
@@ -203,8 +203,8 @@ class DirectoryImporterTests(unittest.TestCase):
                 / "2026"
             )
             ignored_directory.mkdir(parents=True)
-            (ignored_directory / "nao-deve-ler.xml").write_text(
-                "isto nao e um XML", encoding="utf-8"
+            (ignored_directory / "nota.xml").write_bytes(
+                NFSE_XML.replace(b"05029600000368", b"00000000000191")
             )
             repository = SqliteRepository(config.pipeline.database_path)
             repository.initialize()
@@ -215,8 +215,8 @@ class DirectoryImporterTests(unittest.TestCase):
                 repository,
             ).import_all()
 
-            self.assertEqual(result.scanned, 1)
-            self.assertEqual(result.inserted, 1)
+            self.assertEqual(result.scanned, 2)
+            self.assertEqual(result.inserted, 2)
             self.assertEqual(result.failed, 0)
 
     def test_missing_directory_counts_as_failure(self) -> None:

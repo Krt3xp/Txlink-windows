@@ -1,0 +1,49 @@
+[pipeline]
+database_path = "data/pdf-local.sqlite3"
+log_path = "logs/pdf-local.log"
+xml_directory = "xml"
+scan_interval_seconds = 60
+daily_run_time = "02:00"
+recursive = true
+
+[pdf_router]
+enabled = true
+source_directory = "pdf"
+destination_root = "destinos/AGIR"
+default_destination_profile = "agir"
+recursive = true
+
+[[pdf_router.destinations]]
+code = "workcenter"
+root = "destinos/WorkCenter"
+layout = "workcenter"
+
+[mysql]
+enabled = false
+host = "127.0.0.1"
+port = 3306
+database = "work7078_cont_app"
+username = "taxlink"
+password_env = "TAXLINK_MYSQL_PASSWORD"
+table = "nf_importada"
+connect_timeout_seconds = 15
+batch_size = 100
+
+[[units]]
+code = "hugol_teste_pdf"
+tax_id = "05.029.600/0003-68"
+name = "HUGOL"
+enabled = true
+start_year = 2026
+pdf_source_aliases = ["HUGOL"]
+pdf_destination_folder = "AGIR 03 - HUGOL 05.029.600 0003-68 - 333"
+
+[[units]]
+code = "funev_ubs_1_teste_pdf"
+tax_id = "07.776.237/0011-80"
+name = "FUNEV UBS I"
+enabled = true
+start_year = 2026
+pdf_source_aliases = ["FUNEV UBS I"]
+pdf_destination_profile = "workcenter"
+pdf_destination_folder = "FUNEV UBS I - 130"

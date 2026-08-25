@@ -61,7 +61,8 @@ class MysqlDeliveryService:
         # Lotes limitam memória, tamanho da transação e tempo de retenção de lock.
         rows = self.repository.pending_mysql(self.config.batch_size)
         if not rows:
-            return MysqlDeliveryResult(True, 0, 0)
+            # Pode haver eventos pendentes ainda sem os dados completos da nota.
+            return MysqlDeliveryResult(True, 0, int(status["pendentes"]))
 
         connection = self._connector()
         sent = 0

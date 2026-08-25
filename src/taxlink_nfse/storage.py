@@ -11,12 +11,12 @@ import json
 import logging
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from taxlink_nfse.parser import ParsedXmlDocument
+from taxlink_nfse.parser import NfseXmlParser, ParsedXmlDocument, XmlParseError
 
 _logger = logging.getLogger(__name__)
 
@@ -113,6 +113,20 @@ class SqliteRepository:
             )
             """
         )
+        # Uma linha por data local reserva a tentativa diária antes que o ciclo
+        # comece. A chave primária torna a proteção durável entre reinicializações.
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS taxlink_execucao_diaria (
+                data_execucao TEXT PRIMARY KEY,
+                iniciada_em   TEXT NOT NULL,
+                concluida_em  TEXT DEFAULT NULL,
+                status        TEXT NOT NULL
+                    CHECK(status IN ('EXECUTANDO', 'SUCESSO', 'FALHA')),
+                detalhes      TEXT DEFAULT NULL
+            )
+            """
+        )
         indexes = {
             "uk_taxlink_chave": "chave_acesso",
             "idx_taxlink_situacao": "situacao",
@@ -124,12 +138,30 @@ class SqliteRepository:
             str(row[1])
             for row in connection.execute("PRAGMA table_info(taxlink_nfse)")
         }
-        # O CNPJ da unidade substitui o identificador numérico antigo. Remover
-        # primeiro os índices que referenciam a coluna permite preservar a tabela.
+        # O CNPJ da unidade substitui o identificador numérico antigo. Primeiro
+        # criamos e preenchemos as colunas novas; só depois removemos a antiga,
+        # evitando perder o vínculo de registros históricos durante a migração.
+        if "cnpj_unidade" not in columns:
+            connection.execute(
+                "ALTER TABLE taxlink_nfse ADD COLUMN cnpj_unidade TEXT DEFAULT NULL"
+            )
+            columns.add("cnpj_unidade")
         if "system_unit_id" in columns:
+            if "legacy_system_unit_id" not in columns:
+                connection.execute(
+                    "ALTER TABLE taxlink_nfse "
+                    "ADD COLUMN legacy_system_unit_id INTEGER DEFAULT NULL"
+                )
+                columns.add("legacy_system_unit_id")
+            connection.execute(
+                "UPDATE taxlink_nfse SET legacy_system_unit_id = system_unit_id "
+                "WHERE legacy_system_unit_id IS NULL"
+            )
+            SqliteRepository._backfill_unit_cnpj_from_xml(connection)
             connection.execute("DROP INDEX IF EXISTS uk_taxlink_chave_unit")
             connection.execute("DROP INDEX IF EXISTS idx_taxlink_unit")
             connection.execute("ALTER TABLE taxlink_nfse DROP COLUMN system_unit_id")
+            columns.discard("system_unit_id")
         # A coluna foi introduzida na versão Windows para alimentar o monitor.
         # Bancos copiados de versões anteriores são migrados automaticamente.
         if "mysql_enviado_em" not in columns:
@@ -150,17 +182,37 @@ class SqliteRepository:
             connection.execute(
                 "ALTER TABLE taxlink_nfse ADD COLUMN nf_detalhe TEXT DEFAULT NULL"
             )
-        # CNPJ do tomador extraído do XML e usado como unidade fiscal da nota.
-        if "cnpj_unidade" not in columns:
-            connection.execute(
-                "ALTER TABLE taxlink_nfse ADD COLUMN cnpj_unidade TEXT DEFAULT NULL"
-            )
         for name, indexed_columns in indexes.items():
             unique = "UNIQUE " if name == "uk_taxlink_chave" else ""
             connection.execute(
                 f"CREATE {unique}INDEX IF NOT EXISTS {name} "
                 f"ON taxlink_nfse({indexed_columns})"
             )
+
+    @staticmethod
+    def _backfill_unit_cnpj_from_xml(connection: sqlite3.Connection) -> None:
+        """Recupera o CNPJ de linhas antigas antes de retirar o ID numérico."""
+        columns = {
+            str(row[1])
+            for row in connection.execute("PRAGMA table_info(taxlink_nfse)")
+        }
+        if "arquivo_xml" not in columns:
+            return
+        parser = NfseXmlParser()
+        rows = connection.execute(
+            "SELECT id, arquivo_xml FROM taxlink_nfse "
+            "WHERE cnpj_unidade IS NULL AND arquivo_xml IS NOT NULL"
+        ).fetchall()
+        for row in rows:
+            try:
+                document = parser.parse(bytes(row["arquivo_xml"]))
+            except (TypeError, ValueError, XmlParseError):
+                continue
+            if document.unidade_cnpj:
+                connection.execute(
+                    "UPDATE taxlink_nfse SET cnpj_unidade = ? WHERE id = ?",
+                    (document.unidade_cnpj, int(row["id"])),
+                )
 
     def upsert_document(self, document: ParsedXmlDocument) -> str:
         """Direciona uma nota ou evento à regra de consolidação correspondente."""
@@ -260,20 +312,19 @@ class SqliteRepository:
                 "Nota %s atualizada — campos alterados: %s",
                 document.chave_acesso, differing,
             )
-            if not event_code or document.codigo_evento != str(current["codigo_evento"] or ""):
-                connection.execute(
-                    """
-                    UPDATE taxlink_nfse
-                    SET fornecedor = ?, cnpj_fornecedor = ?, cnpj_unidade = ?,
-                        nf_detalhe = ?, codigo_evento = ?, numero_nota = ?,
-                        emissao = ?, valor_nfs = ?, arquivo_xml = ?, nsu = ?,
-                        situacao = ?, enviado_mysql = 0, atualizado_em = ?
-                    WHERE id = ?
-                    """,
-                    (*values.values(), now, int(current["id"])),
-                )
-                self._record_processed_xml(connection, processed_file, now)
-                return "updated"
+            connection.execute(
+                """
+                UPDATE taxlink_nfse
+                SET fornecedor = ?, cnpj_fornecedor = ?, cnpj_unidade = ?,
+                    nf_detalhe = ?, codigo_evento = ?, numero_nota = ?,
+                    emissao = ?, valor_nfs = ?, arquivo_xml = ?, nsu = ?,
+                    situacao = ?, enviado_mysql = 0, atualizado_em = ?
+                WHERE id = ?
+                """,
+                (*values.values(), now, int(current["id"])),
+            )
+            self._record_processed_xml(connection, processed_file, now)
+            return "updated"
 
     def _apply_event(
         self,
@@ -336,18 +387,17 @@ class SqliteRepository:
                 document.chave_acesso, differing,
             )
 
-            if not code or document.codigo_evento != str(current["codigo_evento"] or ""):
-                connection.execute(
-                    """
-                    UPDATE taxlink_nfse
-                    SET codigo_evento = ?, nsu = ?, situacao = ?, arquivo_xml = ?,
-                        enviado_mysql = 0, atualizado_em = ?
-                    WHERE id = ?
-                    """,
-                    (*values.values(), now, int(current["id"])),
-                )
-                self._record_processed_xml(connection, processed_file, now)
-                return "updated"
+            connection.execute(
+                """
+                UPDATE taxlink_nfse
+                SET codigo_evento = ?, nsu = ?, situacao = ?, arquivo_xml = ?,
+                    enviado_mysql = 0, atualizado_em = ?
+                WHERE id = ?
+                """,
+                (*values.values(), now, int(current["id"])),
+            )
+            self._record_processed_xml(connection, processed_file, now)
+            return "updated"
 
     @staticmethod
     def _record_processed_xml(
@@ -491,6 +541,38 @@ class SqliteRepository:
             )
             return cursor.rowcount
 
+    def claim_daily_run(self, run_date: date) -> bool:
+        """Reserva atomicamente a única tentativa permitida para a data local."""
+        with self.transaction(immediate=True) as connection:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO taxlink_execucao_diaria (
+                    data_execucao, iniciada_em, status
+                ) VALUES (?, ?, 'EXECUTANDO')
+                """,
+                (run_date.isoformat(), utc_timestamp()),
+            )
+            return cursor.rowcount == 1
+
+    def finish_daily_run(
+        self, run_date: date, *, succeeded: bool, details: str | None = None
+    ) -> None:
+        """Finaliza a tentativa reservada, preservando sucesso, falha e detalhes."""
+        status = "SUCESSO" if succeeded else "FALHA"
+        with self.transaction(immediate=True) as connection:
+            cursor = connection.execute(
+                """
+                UPDATE taxlink_execucao_diaria
+                   SET concluida_em = ?, status = ?, detalhes = ?
+                 WHERE data_execucao = ? AND status = 'EXECUTANDO'
+                """,
+                (utc_timestamp(), status, details, run_date.isoformat()),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError(
+                    f"Execucao diaria de {run_date.isoformat()} nao esta reservada."
+                )
+
     def status(self) -> dict[str, Any]:
         """Calcula os indicadores usados pelo comando status e pelo monitor."""
         with self.connection() as connection:
@@ -506,6 +588,14 @@ class SqliteRepository:
                   FROM taxlink_nfse
                 """
             ).fetchone()
+            daily_run = connection.execute(
+                """
+                SELECT data_execucao, iniciada_em, concluida_em, status
+                  FROM taxlink_execucao_diaria
+              ORDER BY data_execucao DESC
+                 LIMIT 1
+                """
+            ).fetchone()
             return {
                 "database_path": str(self.database_path),
                 "total": int(row["total"] or 0),
@@ -515,6 +605,7 @@ class SqliteRepository:
                 "ultima_importacao": row["ultima_importacao"],
                 "ultima_atualizacao": row["ultima_atualizacao"],
                 "ultimo_envio_mysql": row["ultimo_envio_mysql"],
+                "ultima_execucao_diaria": dict(daily_run) if daily_run else None,
             }
 
     def integrity_check(self) -> str:

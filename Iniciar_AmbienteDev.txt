@@ -1,0 +1,45 @@
+@echo off
+setlocal EnableExtensions
+
+rem Salve uma copia deste arquivo com extensao .bat para executa-lo.
+rem Ele cria/ativa o ambiente virtual e instala o projeto em modo editavel.
+set "PROJECT_ROOT=%~dp0"
+set "VENV_DIR=%PROJECT_ROOT%.venv"
+set "VENV_PYTHON=%VENV_DIR%\Scripts\python.exe"
+
+if not exist "%PROJECT_ROOT%pyproject.toml" (
+    echo ERRO: execute este arquivo a partir da raiz do TxLink.
+    exit /b 1
+)
+
+where python.exe >nul 2>&1
+if errorlevel 1 (
+    echo ERRO: Python nao encontrado no PATH.
+    exit /b 1
+)
+
+if not exist "%VENV_PYTHON%" (
+    echo Criando o ambiente virtual .venv...
+    python -m venv "%VENV_DIR%"
+    if errorlevel 1 exit /b 1
+)
+
+call "%VENV_DIR%\Scripts\activate.bat"
+if errorlevel 1 exit /b 1
+
+"%VENV_PYTHON%" -m pip install --upgrade pip
+if errorlevel 1 exit /b 1
+"%VENV_PYTHON%" -m pip install -e "%PROJECT_ROOT%"
+if errorlevel 1 exit /b 1
+
+if not exist "%PROJECT_ROOT%config.toml" (
+    copy "%PROJECT_ROOT%config.example.toml" "%PROJECT_ROOT%config.toml" >nul
+)
+if not exist "%PROJECT_ROOT%data" mkdir "%PROJECT_ROOT%data"
+if not exist "%PROJECT_ROOT%logs" mkdir "%PROJECT_ROOT%logs"
+
+echo.
+echo Ambiente de desenvolvimento pronto em %PROJECT_ROOT%
+echo Configure TAXLINK_MYSQL_PASSWORD manualmente quando o MySQL for habilitado.
+echo Nenhuma senha padrao e gravada por este script.
+cmd.exe /K

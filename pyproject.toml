@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "taxlink-nfse"
 version = "1.4.0"
-description = "TxLink Windows: XML NFS-e local para SQLite e MySQL"
+description = "TxLink Windows: XML NFS-e, SQLite, MySQL e roteamento de PDFs"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

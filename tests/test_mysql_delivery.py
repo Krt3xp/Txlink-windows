@@ -127,11 +127,10 @@ class MysqlDeliveryTests(unittest.TestCase):
             repository = SqliteRepository(config.pipeline.database_path)
             repository.initialize()
             parser = NfseXmlParser()
-            repository.upsert_document(7, parser.parse(CANCELLATION_XML))
+            repository.upsert_document(parser.parse(CANCELLATION_XML))
 
             waiting = MysqlDeliveryService(
                 config.mysql,
-                config.units,
                 repository,
                 connector=lambda: self.fail("MySQL não deveria ser acessado"),
             ).send_pending()
@@ -139,12 +138,16 @@ class MysqlDeliveryTests(unittest.TestCase):
             self.assertEqual(waiting.sent, 0)
             self.assertEqual(waiting.pending, 1)
             self.assertEqual(repository.status()["pendentes"], 1)
-            self.assertIsNone(repository.pending_mysql()[0]["numero_nota"])
+            with repository.connection() as connection:
+                numero_nota = connection.execute(
+                    "SELECT numero_nota FROM taxlink_nfse"
+                ).fetchone()[0]
+            self.assertIsNone(numero_nota)
 
-            repository.upsert_document(7, parser.parse(NFSE_XML))
+            repository.upsert_document(parser.parse(NFSE_XML))
             fake = FakeConnection()
             delivered = MysqlDeliveryService(
-                config.mysql, config.units, repository, connector=lambda: fake
+                config.mysql, repository, connector=lambda: fake
             ).send_pending()
 
             self.assertEqual(delivered.sent, 1)

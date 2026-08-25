@@ -13,13 +13,14 @@ import logging
 import os
 import sys
 import time
+from datetime import datetime, time as clock_time, timedelta
 
 from taxlink_nfse.config import AppConfig
 from taxlink_nfse.directory_importer import XmlDirectoryImporter
 from taxlink_nfse.instance_lock import AlreadyRunningError, InstanceLock
 from taxlink_nfse.logging_setup import configure_logging
 from taxlink_nfse.mysql_delivery import MysqlDeliveryService
-from taxlink_nfse.pdf_router import PdfDirectoryRouter
+from taxlink_nfse.pdf_router import PdfInvoiceRouter
 from taxlink_nfse.storage import SqliteRepository
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Define os comandos administrativos e operacionais do TxLink."""
     parser = argparse.ArgumentParser(
         prog="taxlink-nfse",
-        description="Importa XMLs NFS-e e roteia PDFs fiscais por empresa/competencia",
+        description="Importa XMLs NFS-e, entrega ao MySQL e roteia os PDFs",
     )
     parser.add_argument(
         "--config",
@@ -40,18 +41,22 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init-db", help="Cria a tabela SQLite")
     commands.add_parser("import-xml", help="Importa/atualiza os XMLs do diretorio")
-    commands.add_parser("route-pdf", help="Copia PDFs do SAM para empresa/competencia")
     commands.add_parser("sync-mysql", help="Envia as linhas pendentes ao MySQL")
     commands.add_parser(
         "resync-mysql",
         help="Marca todas as notas como pendentes e reenvia ao MySQL",
     )
+    commands.add_parser("route-pdf", help="Copia PDFs para a estrutura por competencia")
     commands.add_parser(
-        "once", help="Roteia PDFs, importa XMLs e envia ao MySQL uma vez"
+        "once", help="Executa XML -> SQLite -> MySQL -> PDFs uma vez"
     )
     commands.add_parser("run", help="Executa o fluxo continuamente")
+    commands.add_parser(
+        "run-daily",
+        help="Executa no máximo um ciclo por dia e aguarda o horário configurado",
+    )
     commands.add_parser("status", help="Exibe totais e pendencias do SQLite")
-    commands.add_parser("doctor", help="Valida configuracao, diretorio e SQLite")
+    commands.add_parser("doctor", help="Valida configuracao, diretorios e destinos")
     return parser
 
 
@@ -70,11 +75,6 @@ def run(argv: list[str] | None = None) -> int:
     try:
         config = AppConfig.load(args.config)
         configure_logging(config.pipeline.log_path, args.verbose)
-        for unit in config.units:
-            if unit.enabled and unit.start_year is None:
-                logger.warning(
-                    "Unidade %s ignorada: start_year nao configurado.", unit.code
-                )
         repository = SqliteRepository(config.pipeline.database_path)
 
         # Estes comandos são somente administrativos e não precisam bloquear a
@@ -97,10 +97,6 @@ def run(argv: list[str] | None = None) -> int:
                 result = _import_xml(config, repository)
                 print(json.dumps(result.as_dict(), ensure_ascii=False))
                 return 1 if result.failed else 0
-            if args.command == "route-pdf":
-                result = _route_pdfs(config)
-                print(json.dumps(result.as_dict(), ensure_ascii=False))
-                return 1 if result.failed else 0
             if args.command == "sync-mysql":
                 result = _sync_mysql(config, repository)
                 print(json.dumps(result.as_dict(), ensure_ascii=False))
@@ -121,12 +117,19 @@ def run(argv: list[str] | None = None) -> int:
                     )
                 )
                 return 0
+            if args.command == "route-pdf":
+                result = _route_pdfs(config)
+                print(json.dumps(result.as_dict(), ensure_ascii=False))
+                return 1 if result.failed else 0
             if args.command == "once":
                 result, failed = _run_cycle(config, repository)
                 print(json.dumps(result, ensure_ascii=False))
                 return 1 if failed else 0
             if args.command == "run":
                 _run_forever(config, repository)
+                return 0
+            if args.command == "run-daily":
+                _run_daily_forever(config, repository)
                 return 0
         return 0
     except KeyboardInterrupt:
@@ -151,44 +154,55 @@ def _sync_mysql(config: AppConfig, repository: SqliteRepository):
 
 
 def _route_pdfs(config: AppConfig):
-    """Executa a etapa SAM/PDF -> árvore contábil oficial."""
-    return PdfDirectoryRouter(config.pdf_routing, config.units).route_all()
+    """Executa apenas a cópia SAAM PDF -> estrutura oficial por competência."""
+    return PdfInvoiceRouter(config.pdf_router, config.units).route_all()
 
 
 def _run_cycle(
     config: AppConfig, repository: SqliteRepository
 ) -> tuple[dict[str, object], bool]:
-    """Executa uma rodada completa e reúne os resultados para log/terminal."""
-    routed = _route_pdfs(config)
+    """Executa as quatro etapas, preservando o PDF mesmo se o MySQL falhar."""
     imported = _import_xml(config, repository)
-    delivered = _sync_mysql(config, repository)
+    mysql_failed = False
+    mysql_sent = 0
+    try:
+        delivered = _sync_mysql(config, repository)
+        mysql_result: dict[str, object] = delivered.as_dict()
+        mysql_sent = delivered.sent
+    except Exception as exc:
+        # A indisponibilidade do MySQL não deve bloquear o arquivo oficial de
+        # PDFs. As linhas permanecem pendentes no SQLite para a próxima rodada.
+        mysql_failed = True
+        mysql_result = {"error": str(exc)}
+        logger.exception("Falha no envio MySQL; o roteamento de PDFs continuará")
+
+    routed = _route_pdfs(config)
     result = {
-        "pdf": routed.as_dict(),
         "xml": imported.as_dict(),
-        "mysql": delivered.as_dict(),
+        "mysql": mysql_result,
+        "pdf": routed.as_dict(),
     }
-    failed = bool(routed.failed or imported.failed)
+    failed = bool(imported.failed or mysql_failed or routed.failed)
     if failed:
         logger.warning(
-            "Ciclo com falhas: %d erros PDF, %d erros XML, %d PDFs copiados, "
-            "%d XMLs importados, %d ja processados, %d enviados",
-            routed.failed,
+            "Ciclo com falhas: xml_erros=%d mysql_erro=%s pdf_erros=%d "
+            "importados=%d enviados=%d pdfs_copiados=%d",
             imported.failed,
-            routed.copied,
+            mysql_failed,
+            routed.failed,
             imported.inserted + imported.updated,
-            imported.skipped,
-            delivered.sent,
+            mysql_sent,
+            routed.copied,
         )
     else:
         logger.info(
-            "Ciclo concluido: %d PDFs copiados, %d duplicados, %d XMLs importados, "
-            "%d ja processados, %d inalterados, %d enviados ao MySQL",
-            routed.copied,
-            routed.duplicates,
+            "Ciclo concluido: %d importados, %d XMLs inalterados, "
+            "%d enviados ao MySQL, %d PDFs copiados, %d PDFs inalterados",
             imported.inserted + imported.updated,
-            imported.skipped,
             imported.unchanged,
-            delivered.sent,
+            mysql_sent,
+            routed.copied,
+            routed.unchanged,
         )
     return result, failed
 
@@ -231,6 +245,63 @@ def _run_forever(config: AppConfig, repository: SqliteRepository) -> None:
         time.sleep(config.pipeline.scan_interval_seconds)
 
 
+def _run_daily_forever(config: AppConfig, repository: SqliteRepository) -> None:
+    """Executa uma única tentativa por data local e aguarda o dia seguinte."""
+    while True:
+        try:
+            _run_daily_attempt(config, repository)
+        except Exception:
+            logger.exception("Falha ao controlar a execucao diaria do TaxLink")
+            # A reserva não pôde ser confirmada; uma nova tentativa curta
+            # permite recuperar falhas transitórias do disco ou da rede.
+            time.sleep(60.0)
+            continue
+        _wait_for_next_daily_time(config.pipeline.daily_run_time)
+
+
+def _run_daily_attempt(
+    config: AppConfig,
+    repository: SqliteRepository,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Reserva e executa a tentativa do dia; retorna falso se ela já existia."""
+    run_date = (now or datetime.now()).date()
+    if not repository.claim_daily_run(run_date):
+        logger.info("Execucao diaria de %s ja registrada; ciclo ignorado.", run_date)
+        return False
+
+    logger.info("Iniciando execucao diaria de %s.", run_date)
+    try:
+        result, failed = _run_cycle(config, repository)
+    except Exception as exc:
+        repository.finish_daily_run(
+            run_date,
+            succeeded=False,
+            details=json.dumps({"error": str(exc)}, ensure_ascii=False),
+        )
+        logger.exception("Execucao diaria de %s falhou.", run_date)
+    else:
+        repository.finish_daily_run(
+            run_date,
+            succeeded=not failed,
+            details=json.dumps(result, ensure_ascii=False),
+        )
+    return True
+
+
+def _wait_for_next_daily_time(daily_run_time: clock_time) -> None:
+    """Espera o horário do dia seguinte, revendo o relógio a cada minuto."""
+    target_date = datetime.now().date() + timedelta(days=1)
+    target = datetime.combine(target_date, daily_run_time)
+    logger.info("Proxima execucao diaria prevista para %s.", target.isoformat(" "))
+    while True:
+        remaining = (target - datetime.now()).total_seconds()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, 60.0))
+
+
 def _doctor(config: AppConfig, repository: SqliteRepository) -> int:
     """Faz verificações seguras de pré-requisitos sem importar ou enviar notas."""
     failures: list[str] = []
@@ -245,24 +316,30 @@ def _doctor(config: AppConfig, repository: SqliteRepository) -> int:
     else:
         failures.append(f"diretorio XML indisponivel: {config.pipeline.xml_directory}")
 
-    if config.pdf_routing.enabled:
-        if config.pdf_routing.source_directory.is_dir():
-            print(f"OK diretorio PDF: {config.pdf_routing.source_directory}")
+    if config.pdf_router.enabled:
+        if config.pdf_router.source_directory.is_dir():
+            print(f"OK diretorio PDF: {config.pdf_router.source_directory}")
         else:
             failures.append(
-                f"diretorio PDF indisponivel: {config.pdf_routing.source_directory}"
+                f"diretorio PDF indisponivel: {config.pdf_router.source_directory}"
             )
-        if config.pdf_routing.destination_root.is_dir():
-            print(f"OK raiz de destino PDF: {config.pdf_routing.destination_root}")
-        else:
-            failures.append(
-                "raiz de destino PDF indisponivel: "
-                f"{config.pdf_routing.destination_root}"
-            )
-        try:
-            import pypdf  # noqa: F401
-        except ImportError:
-            failures.append("dependencia pypdf ausente")
+        selected_profiles = {
+            unit.pdf_destination_profile
+            or config.pdf_router.default_destination_profile
+            for unit in config.units
+            if unit.enabled and unit.pdf_destination_folder
+        }
+        for profile_code in sorted(selected_profiles):
+            profile = config.pdf_router.profile_for(profile_code)
+            if profile.root.is_dir():
+                print(
+                    f"OK destino PDF [{profile.code}/{profile.layout}]: "
+                    f"{profile.root}"
+                )
+            else:
+                failures.append(
+                    f"destino PDF [{profile.code}] indisponivel: {profile.root}"
+                )
     else:
         print("AVISO roteamento de PDF desabilitado na configuracao")
 

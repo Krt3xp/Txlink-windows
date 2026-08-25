@@ -12,6 +12,27 @@ if errorlevel 1 goto :directory_error
 if not exist "%OLD_DIR%" mkdir "%OLD_DIR%"
 if errorlevel 1 goto :directory_error
 
+rem Prefere o ambiente virtual do projeto e usa o Python do PATH como alternativa.
+if exist "%PROJECT_ROOT%.venv\Scripts\python.exe" (
+    set "PYTHON_EXE=%PROJECT_ROOT%.venv\Scripts\python.exe"
+) else (
+    where python.exe >nul 2>&1
+    if errorlevel 1 goto :python_error
+    set "PYTHON_EXE=python.exe"
+)
+
+rem Prepara o ambiente antes de mover os executaveis atuais. Assim, uma falha
+rem de dependencia nao deixa a pasta dist sem uma versao utilizavel.
+"%PYTHON_EXE%" -m PyInstaller --version >nul 2>&1
+if errorlevel 1 (
+    echo PyInstaller nao encontrado. Instalando dependencias de build...
+    "%PYTHON_EXE%" -m pip install -r "%PROJECT_ROOT%requirements.txt"
+    if errorlevel 1 goto :dependency_error
+)
+
+"%PYTHON_EXE%" -m PyInstaller --version >nul 2>&1
+if errorlevel 1 goto :dependency_error
+
 rem Usa um formato independente das configuracoes regionais do Windows.
 for /f "usebackq delims=" %%I in (`powershell.exe -NoProfile -Command "Get-Date -Format 'yyyyMMdd_HHmmss'"`) do set "BUILD_TIMESTAMP=%%I"
 if not defined BUILD_TIMESTAMP goto :timestamp_error
@@ -21,15 +42,6 @@ if errorlevel 1 goto :archive_error
 
 call :archive_executable "taxlink-nfse-service.exe"
 if errorlevel 1 goto :archive_error
-
-rem Prefere o ambiente virtual do projeto e usa o Python do PATH como alternativa.
-if exist "%PROJECT_ROOT%.venv\Scripts\python.exe" (
-    set "PYTHON_EXE=%PROJECT_ROOT%.venv\Scripts\python.exe"
-) else (
-    where python.exe >nul 2>&1
-    if errorlevel 1 goto :python_error
-    set "PYTHON_EXE=python.exe"
-)
 
 echo.
 echo Gerando os novos executaveis...
@@ -78,6 +90,12 @@ exit /b 1
 
 :python_error
 echo ERRO: Python nao encontrado na pasta .venv nem no PATH.
+exit /b 1
+
+:dependency_error
+echo ERRO: Nao foi possivel instalar ou carregar o PyInstaller.
+echo Verifique o acesso a internet e execute:
+echo   "%PYTHON_EXE%" -m pip install -r "%PROJECT_ROOT%requirements.txt"
 exit /b 1
 
 :build_error

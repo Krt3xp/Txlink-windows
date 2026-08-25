@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
 from taxlink_nfse.parser import NfseXmlParser
@@ -56,6 +57,63 @@ class StorageTests(unittest.TestCase):
             self.assertIn("cnpj_unidade", columns)
             self.assertNotIn("system_unit_id", columns)
             self.assertIn("taxlink_xml_processado", tables)
+            self.assertIn("taxlink_execucao_diaria", tables)
+
+    def test_daily_run_can_be_claimed_only_once_per_date(self) -> None:
+        """A reserva persiste no SQLite e bloqueia reinícios no mesmo dia."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = write_config(Path(temp_dir))
+            repository = SqliteRepository(config.pipeline.database_path)
+            repository.initialize()
+            run_date = date(2026, 8, 21)
+
+            self.assertTrue(repository.claim_daily_run(run_date))
+            self.assertFalse(repository.claim_daily_run(run_date))
+            repository.finish_daily_run(run_date, succeeded=True, details="{}")
+
+            daily = repository.status()["ultima_execucao_diaria"]
+            self.assertEqual(daily["data_execucao"], "2026-08-21")
+            self.assertEqual(daily["status"], "SUCESSO")
+
+    def test_legacy_unit_id_and_xml_cnpj_survive_schema_migration(self) -> None:
+        """A troca do ID pelo CNPJ preserva o vínculo fiscal e o ID de auditoria."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "legacy-with-data.sqlite3"
+            with closing(sqlite3.connect(database_path)) as connection:
+                connection.execute(
+                    """
+                    CREATE TABLE taxlink_nfse (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        system_unit_id INTEGER NOT NULL,
+                        chave_acesso TEXT NOT NULL,
+                        situacao TEXT NOT NULL DEFAULT 'NORMAL',
+                        emissao TEXT,
+                        arquivo_xml BLOB,
+                        nsu INTEGER,
+                        enviado_mysql INTEGER NOT NULL DEFAULT 1,
+                        atualizado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO taxlink_nfse (
+                        system_unit_id, chave_acesso, arquivo_xml
+                    ) VALUES (?, ?, ?)
+                    """,
+                    (7, "chave-legada", NFSE_XML),
+                )
+                connection.commit()
+
+            repository = SqliteRepository(database_path)
+            repository.initialize()
+
+            with repository.connection() as connection:
+                row = connection.execute(
+                    "SELECT cnpj_unidade, legacy_system_unit_id FROM taxlink_nfse"
+                ).fetchone()
+            self.assertEqual(row["cnpj_unidade"], "05029600000368")
+            self.assertEqual(row["legacy_system_unit_id"], 7)
 
     def test_file_signature_is_atomic_with_document_upsert(self) -> None:
         """Falha ao registrar arquivo também deve desfazer a inclusão da nota."""
@@ -114,6 +172,45 @@ class StorageTests(unittest.TestCase):
             self.assertIn("nota_fiscal_id", columns)
             self.assertEqual(xml, NFSE_XML)
             self.assertEqual(cnpj_unidade, "05029600000368")
+
+    def test_invoice_change_updates_even_when_event_code_is_unchanged(self) -> None:
+        """Alterações de negócio nunca podem cair sem retorno ou sem UPDATE."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = write_config(Path(temp_dir))
+            repository = SqliteRepository(config.pipeline.database_path)
+            repository.initialize()
+            document = replace(
+                NfseXmlParser().parse(NFSE_XML),
+                codigo_evento="101101",
+            )
+            repository.upsert_document(document)
+            repository.mark_mysql_sent([repository.pending_mysql()[0]["id"]])
+
+            outcome = repository.upsert_document(
+                replace(document, fornecedor="Fornecedor corrigido")
+            )
+
+            self.assertEqual(outcome, "updated")
+            self.assertEqual(repository.pending_mysql()[0]["fornecedor"], "Fornecedor corrigido")
+
+    def test_event_change_updates_even_when_event_code_is_unchanged(self) -> None:
+        """Reaplicação do código com situação nova reabre a entrega ao MySQL."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = write_config(Path(temp_dir))
+            repository = SqliteRepository(config.pipeline.database_path)
+            repository.initialize()
+            invoice = NfseXmlParser().parse(NFSE_XML)
+            event = NfseXmlParser().parse(CANCELLATION_XML)
+            repository.upsert_document(invoice)
+            repository.upsert_document(event)
+            repository.mark_mysql_sent([repository.pending_mysql()[0]["id"]])
+
+            outcome = repository.upsert_document(
+                replace(event, situacao="SUBSTITUIDA")
+            )
+
+            self.assertEqual(outcome, "updated")
+            self.assertEqual(repository.pending_mysql()[0]["situacao"], "SUBSTITUIDA")
 
     def test_event_updates_existing_note_and_reopens_delivery(self) -> None:
         """Evento altera situação/código e preserva o XML original da nota."""

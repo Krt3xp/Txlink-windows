@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 from taxlink_nfse.config import AppConfig
@@ -20,11 +21,16 @@ class WindowsInstallerTests(unittest.TestCase):
     def _raw(self, root: Path) -> dict[str, object]:
         xml_directory = root / "XML NFSE"
         xml_directory.mkdir()
+        pdf_directory = root / "PDF"
+        pdf_directory.mkdir()
         return {
             "install_directory": str(root / "TxLink"),
             "xml_directory": str(xml_directory),
             "daily_at": "02:30",
             "install_task": True,
+            "pdf_enabled": True,
+            "pdf_source_directory": str(pdf_directory),
+            "pdf_destination_root": str(root / "AGIR"),
             "mysql_enabled": True,
             "mysql_host": "mysql.local",
             "mysql_port": "3306",
@@ -36,6 +42,8 @@ class WindowsInstallerTests(unittest.TestCase):
             "system_unit_id": "7",
             "unit_tax_id": "05.029.600/0003-68",
             "unit_name": "HUGOL",
+            "pdf_source_aliases": "HUGOL, AGIR 03",
+            "pdf_destination_folder": "AGIR 03 - HUGOL 05.029.600 0003-68 - 333",
         }
 
     def test_builds_configuration_without_mysql_password(self) -> None:
@@ -54,7 +62,24 @@ class WindowsInstallerTests(unittest.TestCase):
             self.assertEqual(loaded.mysql.host, "mysql.local")
             self.assertEqual(loaded.units[0].tax_id, "05029600000368")
             self.assertEqual(loaded.pipeline.xml_directory, root / "XML NFSE")
+            self.assertEqual(loaded.pipeline.daily_run_time.strftime("%H:%M"), "02:30")
+            self.assertEqual(loaded.units[0].start_year, datetime.now().year)
+            self.assertTrue(loaded.pdf_router.enabled)
+            self.assertEqual(loaded.pdf_router.source_directory, root / "PDF")
+            self.assertEqual(loaded.units[0].pdf_source_aliases, ("HUGOL", "AGIR 03"))
             self.assertNotIn("segredo-nao-gravado", content)
+
+    def test_system_unit_id_is_optional_for_cnpj_based_mapping(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            raw = self._raw(root)
+            raw["system_unit_id"] = ""
+            raw["start_year"] = "2026"
+
+            content = build_config(validate_values(raw))
+
+            self.assertNotIn("system_unit_id =", content)
+            self.assertIn("start_year = 2026", content)
 
     def test_rejects_invalid_schedule(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

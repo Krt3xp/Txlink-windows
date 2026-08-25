@@ -70,7 +70,7 @@ $task = New-ScheduledTask `
     -Trigger $trigger `
     -Principal $principal `
     -Settings $settings `
-    -Description "Importa XMLs NFS-e para SQLite e envia pendencias ao MySQL."
+    -Description "Importa XMLs, envia pendencias ao MySQL e roteia PDFs por competencia."
 
 if ($LogonType -eq "Password") {
     $credential = Get-Credential -UserName $identity `

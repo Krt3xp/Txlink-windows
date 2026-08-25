@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 MYSQL_PASSWORD_ENV = "TAXLINK_MYSQL_PASSWORD"
 TASK_NAME = "TaxLink NFS-e Collector"
 
@@ -43,6 +43,9 @@ class InstallerValues:
     xml_directory: Path
     daily_at: str
     install_task: bool
+    pdf_enabled: bool
+    pdf_source_directory: Path
+    pdf_destination_root: Path
     mysql_enabled: bool
     mysql_host: str
     mysql_port: int
@@ -51,9 +54,12 @@ class InstallerValues:
     mysql_password: str
     mysql_table: str
     unit_code: str
-    system_unit_id: int
+    system_unit_id: int | None
+    start_year: int
     unit_tax_id: str
     unit_name: str
+    pdf_source_aliases: tuple[str, ...]
+    pdf_destination_folder: str
 
 
 def _toml_string(value: object) -> str:
@@ -89,9 +95,24 @@ def validate_values(raw: dict[str, object]) -> InstallerValues:
 
     daily_at = str(raw["daily_at"]).strip()
     try:
-        datetime.strptime(daily_at, "%H:%M")
+        parsed_daily_at = datetime.strptime(daily_at, "%H:%M")
     except ValueError as exc:
         raise ValueError("O horário deve usar o formato HH:mm, por exemplo 02:00.") from exc
+    daily_at = parsed_daily_at.strftime("%H:%M")
+
+    pdf_enabled = bool(raw.get("pdf_enabled", False))
+    pdf_source_directory = Path(
+        str(raw.get("pdf_source_directory", r"C:\SAAM\PDF"))
+    ).expanduser()
+    pdf_destination_root = Path(
+        str(raw.get("pdf_destination_root", r"X:\AGIR"))
+    ).expanduser()
+    if pdf_enabled and not pdf_source_directory.is_absolute():
+        raise ValueError("A origem dos PDFs deve ser um caminho absoluto.")
+    if pdf_enabled and not pdf_source_directory.is_dir():
+        raise ValueError(f"Diretório de PDFs não encontrado: {pdf_source_directory}")
+    if pdf_enabled and not pdf_destination_root.is_absolute():
+        raise ValueError("O destino dos PDFs deve ser um caminho absoluto.")
 
     mysql_enabled = bool(raw["mysql_enabled"])
     mysql_host = str(raw["mysql_host"]).strip()
@@ -115,22 +136,46 @@ def validate_values(raw: dict[str, object]) -> InstallerValues:
     unit_code = str(raw["unit_code"]).strip()
     unit_name = str(raw["unit_name"]).strip()
     unit_tax_id = normalize_cnpj(raw["unit_tax_id"])
+    system_unit_id_text = str(raw.get("system_unit_id", "")).strip()
     try:
-        system_unit_id = int(str(raw["system_unit_id"]).strip())
+        system_unit_id = int(system_unit_id_text) if system_unit_id_text else None
     except ValueError as exc:
         raise ValueError("O system_unit_id deve ser um número inteiro.") from exc
+    try:
+        start_year = int(str(raw.get("start_year", datetime.now().year)).strip())
+    except ValueError as exc:
+        raise ValueError("O ano inicial deve possuir quatro dígitos.") from exc
     if not unit_code or not unit_name:
         raise ValueError("Preencha o código e o nome da unidade.")
-    if system_unit_id <= 0:
+    if system_unit_id is not None and system_unit_id <= 0:
         raise ValueError("O system_unit_id deve ser maior que zero.")
+    if not 1000 <= start_year <= 9999:
+        raise ValueError("O ano inicial deve possuir quatro dígitos.")
     if len(unit_tax_id) != 14:
         raise ValueError("O CNPJ da unidade deve possuir 14 dígitos.")
+    aliases_raw = str(raw.get("pdf_source_aliases", ""))
+    pdf_source_aliases = tuple(
+        alias.strip() for alias in aliases_raw.split(",") if alias.strip()
+    )
+    pdf_destination_folder = str(raw.get("pdf_destination_folder", "")).strip()
+    if pdf_enabled and not pdf_destination_folder:
+        raise ValueError("Informe o nome da pasta de destino da empresa.")
+    if pdf_destination_folder and (
+        pdf_destination_folder in {".", ".."}
+        or Path(pdf_destination_folder).name != pdf_destination_folder
+        or any(char in pdf_destination_folder for char in '<>:"/\\|?*')
+        or pdf_destination_folder.endswith((" ", "."))
+    ):
+        raise ValueError("O nome da pasta de destino da empresa é inválido.")
 
     return InstallerValues(
         install_directory=install_directory,
         xml_directory=xml_directory,
         daily_at=daily_at,
         install_task=bool(raw["install_task"]),
+        pdf_enabled=pdf_enabled,
+        pdf_source_directory=pdf_source_directory,
+        pdf_destination_root=pdf_destination_root,
         mysql_enabled=mysql_enabled,
         mysql_host=mysql_host,
         mysql_port=mysql_port,
@@ -140,19 +185,36 @@ def validate_values(raw: dict[str, object]) -> InstallerValues:
         mysql_table=mysql_table,
         unit_code=unit_code,
         system_unit_id=system_unit_id,
+        start_year=start_year,
         unit_tax_id=unit_tax_id,
         unit_name=unit_name,
+        pdf_source_aliases=pdf_source_aliases,
+        pdf_destination_folder=pdf_destination_folder,
     )
 
 
 def build_config(values: InstallerValues) -> str:
     """Monta o config.toml completo sem incluir a senha do MySQL."""
     enabled = "true" if values.mysql_enabled else "false"
+    pdf_enabled = "true" if values.pdf_enabled else "false"
+    pdf_aliases = ", ".join(_toml_string(alias) for alias in values.pdf_source_aliases)
+    legacy_id = (
+        f"system_unit_id = {values.system_unit_id}\n"
+        if values.system_unit_id is not None
+        else ""
+    )
     return f"""[pipeline]
 database_path = "data/taxlink-nfse.sqlite3"
 log_path = "logs/taxlink-nfse.log"
 xml_directory = {_toml_string(values.xml_directory)}
 scan_interval_seconds = 60
+daily_run_time = {_toml_string(values.daily_at)}
+recursive = true
+
+[pdf_router]
+enabled = {pdf_enabled}
+source_directory = {_toml_string(values.pdf_source_directory)}
+destination_root = {_toml_string(values.pdf_destination_root)}
 recursive = true
 
 [mysql]
@@ -168,10 +230,13 @@ batch_size = 100
 
 [[units]]
 code = {_toml_string(values.unit_code)}
-system_unit_id = {values.system_unit_id}
+{legacy_id}start_year = {values.start_year}
 tax_id = {_toml_string(values.unit_tax_id)}
 name = {_toml_string(values.unit_name)}
 enabled = true
+pdf_source_aliases = [{pdf_aliases}]
+pdf_destination_folder = {_toml_string(values.pdf_destination_folder)}
+destination_name = {_toml_string(values.pdf_destination_folder or values.unit_name)}
 """
 
 
@@ -402,6 +467,18 @@ def collect_values() -> InstallerValues:
         "daily_at": _prompt("Horário diário (HH:mm)", "02:00"),
         "install_task": _prompt_yes_no("Registrar a tarefa diária?", default=True),
     }
+    pdf_enabled = _prompt_yes_no("Habilitar o roteamento de PDFs?", default=False)
+    raw["pdf_enabled"] = pdf_enabled
+    if pdf_enabled:
+        raw["pdf_source_directory"] = _prompt(
+            "Diretório dos PDFs do SAAM", r"C:\SAAM\PDF"
+        )
+        raw["pdf_destination_root"] = _prompt(
+            "Raiz AGIR para destino dos PDFs", r"X:\AGIR"
+        )
+    else:
+        raw["pdf_source_directory"] = r"C:\SAAM\PDF"
+        raw["pdf_destination_root"] = r"X:\AGIR"
 
     print("\n2/3 - MySQL")
     mysql_enabled = _prompt_yes_no("Habilitar o envio ao MySQL?", default=False)
@@ -427,9 +504,21 @@ def collect_values() -> InstallerValues:
 
     print("\n3/3 - Unidade")
     raw["unit_code"] = _prompt("Código da unidade", "hugol")
-    raw["system_unit_id"] = _prompt("system_unit_id", "2")
+    raw["system_unit_id"] = _prompt("system_unit_id legado (opcional)", "")
+    raw["start_year"] = _prompt("Ano inicial dos XMLs", str(datetime.now().year))
     raw["unit_tax_id"] = _prompt("CNPJ da unidade", "05.029.600/0003-68")
     raw["unit_name"] = _prompt("Nome da unidade", "HUGOL")
+    if pdf_enabled:
+        raw["pdf_source_aliases"] = _prompt(
+            "Aliases da pasta PDF (separados por vírgula)", "HUGOL"
+        )
+        raw["pdf_destination_folder"] = _prompt(
+            "Nome completo da pasta da empresa",
+            "AGIR 03 - HUGOL 05.029.600 0003-68 - 333",
+        )
+    else:
+        raw["pdf_source_aliases"] = ""
+        raw["pdf_destination_folder"] = ""
     return validate_values(raw)
 
 
@@ -498,14 +587,21 @@ def print_summary(values: InstallerValues) -> None:
         else "desabilitado"
     )
     task = f"diária às {values.daily_at}" if values.install_task else "não registrar"
+    pdf_destination = (
+        f"{values.pdf_source_directory} -> {values.pdf_destination_root}"
+        if values.pdf_enabled
+        else "desabilitado"
+    )
     print("\nResumo:")
     print(f"  Instalação: {values.install_directory}")
     print(f"  XMLs do SAAM: {values.xml_directory}")
     print(f"  Tarefa: {task}")
+    print(f"  PDFs: {pdf_destination}")
     print(f"  MySQL: {mysql_destination}")
+    legacy_id = values.system_unit_id if values.system_unit_id is not None else "não usado"
     print(
-        f"  Unidade: {values.unit_code} / ID {values.system_unit_id} / "
-        f"CNPJ {values.unit_tax_id}"
+        f"  Unidade: {values.unit_code} / ID legado {legacy_id} / "
+        f"CNPJ {values.unit_tax_id} / início {values.start_year}"
     )
 
 

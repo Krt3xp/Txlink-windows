@@ -53,9 +53,10 @@ class XmlDirectoryImporter:
     ):
         """Recebe dependências prontas para facilitar testes sem acesso externo."""
         self.config = config
-        self.units = tuple(
-            unit for unit in units if unit.enabled and unit.start_year is not None
-        )
+        # ``start_year`` foi adicionado depois das primeiras instalações. Uma
+        # unidade sem esse campo continua ativa e é varrida sem corte por ano;
+        # quando informado, o filtro otimizado é aplicado.
+        self.units = tuple(unit for unit in units if unit.enabled)
         self.repository = repository
         self.parser = parser or NfseXmlParser()
         self.logger = logging.getLogger(__name__)
@@ -132,8 +133,8 @@ class XmlDirectoryImporter:
         configured_tax_ids = {unit.tax_id for unit in self.units}
         configured_unit_start_years: dict[str, int] = {}
         for unit in self.units:
-            # start_year não pode ser None porque __init__ já filtrou as
-            # unidades que não devem participar da varredura.
+            if unit.start_year is None:
+                continue
             start_year = int(unit.start_year)
             configured_unit_start_years[unit.code.casefold()] = start_year
             configured_unit_start_years[unit.tax_id] = start_year
