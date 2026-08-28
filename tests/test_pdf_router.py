@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 from taxlink_nfse.pdf_router import (
     PdfInvoiceRouter,
     PdfReadError,
+    PdfRoutingError,
     PdfTextExtractor,
-    extract_cnpjs,
     extract_company_name,
     extract_emission_date,
 )
@@ -34,19 +36,52 @@ class FakePdfTextExtractor:
 
 
 class WrongTargetPdfRouter(PdfInvoiceRouter):
-    """Simula uma regressão futura que tente copiar para outra pasta final."""
+    """Simula uma regressão futura que tente mover para outra pasta final."""
 
     def destination_for(self, unit, issued_on, filename):
-        return self.config.destination_root / "PASTA INCORRETA" / filename
+        return unit.pdf_destination_path.parent / "PASTA INCORRETA" / filename
 
 
 class PdfRouterTests(unittest.TestCase):
-    """Garante prioridade da pasta, fallback por CNPJ e cópia idempotente."""
+    """Garante identificação exclusiva pela pasta e movimentação segura."""
+
+    def test_ignores_unit_disabled_only_for_pdf(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source_file = root / "pdf" / "05029600000368" / "nota.pdf"
+            source_file.parent.mkdir(parents=True)
+            source_file.write_bytes(b"nao-deve-ser-lido")
+            config = write_config(
+                root,
+                pdf_enabled=True,
+                tax_id="05029600000368",
+            )
+            extractor = FakePdfTextExtractor(error=PdfReadError("leitura indevida"))
+            router = PdfInvoiceRouter(
+                config.pdf_router,
+                (replace(config.units[0], xml_enabled=True, pdf_enabled=False),),
+                extractor,
+            )
+
+            self.assertEqual(router.units, ())
+            with self.assertLogs("taxlink_nfse.pdf_router", level="INFO") as logs:
+                result = router.route_all()
+
+            self.assertEqual(result.ignored, 1)
+            self.assertEqual(result.failed, 0)
+            self.assertEqual(extractor.paths, [])
+            self.assertTrue(source_file.is_file())
+            self.assertFalse((root / "archive").exists())
+            operation_log = "\n".join(logs.output)
+            self.assertIn(
+                f"[05029600000368] PDF ignorado: {source_file}", operation_log
+            )
+            self.assertIn("motivo=roteamento de PDF desabilitado", operation_log)
 
     def test_routes_by_first_directory_without_cnpj_in_pdf(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            source_file = root / "pdf" / "PASTA U1" / "nota.pdf"
+            source_file = root / "pdf" / "05029600000368" / "nota.pdf"
             source_file.parent.mkdir(parents=True)
             source_file.write_bytes(b"pdf-original")
             config = write_config(root, pdf_enabled=True)
@@ -71,18 +106,25 @@ class PdfRouterTests(unittest.TestCase):
                 / "nota.pdf"
             )
             self.assertEqual(destination.read_bytes(), b"pdf-original")
-            self.assertEqual(first.copied, 1)
-            self.assertEqual(second.unchanged, 1)
+            self.assertEqual(first.moved, 1)
+            self.assertEqual(second.moved, 0)
+            self.assertEqual(second.scanned, 0)
+            self.assertFalse(source_file.exists())
             operation_log = "\n".join(logs.output)
-            self.assertIn(f"origem={source_file}", operation_log)
-            self.assertIn(f"destino={destination}", operation_log)
+            self.assertIn(
+                f"[05029600000368] Origem do PDF: {source_file}", operation_log
+            )
+            self.assertIn(
+                f"[05029600000368] Destino do PDF: {destination}", operation_log
+            )
+            self.assertIn(
+                f"[05029600000368] Pasta criada com sucesso: {destination.parent}",
+                operation_log,
+            )
             self.assertIn("status=SUCESSO", operation_log)
-            self.assertIn("status=IGNORADO motivo=arquivo_ja_existente", operation_log)
-            self.assertIn("unidade=u1", operation_log)
-            self.assertIn("cnpj=05029600000368", operation_log)
             self.assertIn("data_emissao=2026-01-15", operation_log)
 
-    def test_falls_back_to_configured_cnpj_when_pdf_is_at_source_root(self) -> None:
+    def test_ignores_pdf_at_source_root_without_reading_its_cnpj(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             source_file = root / "pdf" / "nota-raiz.pdf"
@@ -90,78 +132,8 @@ class PdfRouterTests(unittest.TestCase):
             source_file.write_bytes(b"pdf-original")
             config = write_config(root, pdf_enabled=True)
             extractor = FakePdfTextExtractor(
-                "CNPJ Destinatário 05.029.600/0003-68\n"
-                "Data/Hora da Emissão da NFS-e: 2026-07-20\n"
-                "Nome Empresarial: Unidade Teste"
+                error=PdfReadError("o conteúdo não deveria ser lido")
             )
-
-            result = PdfInvoiceRouter(
-                config.pdf_router, config.units, extractor
-            ).route_all()
-
-            self.assertEqual(result.copied, 1)
-            expected = (
-                root
-                / "archive"
-                / "AGIR"
-                / "Ano 2026"
-                / "Empresas"
-                / "AGIR 03 - Unidade Teste"
-                / "07"
-                / "02.01. SERVICOS CONTRATADOS"
-                / "nota-raiz.pdf"
-            )
-            self.assertTrue(expected.is_file())
-
-    def test_routes_workcenter_profile_and_reuses_existing_month_name(self) -> None:
-        """WorkCenter inclui Fis-Contábil e aceita mês existente sem espaço padrão."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            source_file = root / "pdf" / "PASTA U1" / "nota.pdf"
-            source_file.parent.mkdir(parents=True)
-            source_file.write_bytes(b"pdf-workcenter")
-            config = write_config(
-                root,
-                pdf_enabled=True,
-                pdf_destination_profile="workcenter",
-            )
-            company_directory = (
-                root
-                / "archive"
-                / "WorkCenter"
-                / "Ano 2026"
-                / "Fis-Contábil"
-                / "Empresas"
-                / "AGIR 03 - Unidade Teste"
-            )
-            existing_month = company_directory / "06- JUNHO"
-            existing_month.mkdir(parents=True)
-            extractor = FakePdfTextExtractor("Data de Emissão: 15/06/2026")
-            router = PdfInvoiceRouter(config.pdf_router, config.units, extractor)
-
-            canonical = router.destination_for(
-                config.units[0], date(2026, 7, 15), "futura.pdf"
-            )
-            self.assertEqual(canonical.parents[1].name, "07 - JULHO")
-
-            result = router.route_all()
-
-            destination = (
-                existing_month
-                / "02.01. SERVICOS CONTRATADOS"
-                / "nota.pdf"
-            )
-            self.assertEqual(result.copied, 1)
-            self.assertEqual(destination.read_bytes(), b"pdf-workcenter")
-
-    def test_ignores_pdf_when_no_cnpj_matches_config(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            source_file = root / "pdf" / "DESCONHECIDA" / "nota.pdf"
-            source_file.parent.mkdir(parents=True)
-            source_file.write_bytes(b"pdf-original")
-            config = write_config(root, pdf_enabled=True)
-            extractor = FakePdfTextExtractor("CNPJ 99.999.999/9999-99")
 
             with self.assertLogs("taxlink_nfse.pdf_router", level="INFO") as logs:
                 result = PdfInvoiceRouter(
@@ -170,16 +142,159 @@ class PdfRouterTests(unittest.TestCase):
 
             self.assertEqual(result.ignored, 1)
             self.assertEqual(result.failed, 0)
+            self.assertEqual(extractor.paths, [])
+            self.assertTrue(source_file.is_file())
             self.assertFalse((root / "archive").exists())
-            self.assertIn(
-                "status=IGNORADO motivo=unidade_nao_configurada",
-                "\n".join(logs.output),
+            self.assertIn("[ausente] PDF ignorado", "\n".join(logs.output))
+
+    def test_matches_masked_and_unmasked_tax_id_in_source_directory(self) -> None:
+        combinations = (
+            ("05029600000368", "05.029.600 0003-68"),
+            ("05.029.600/0003-68", "05029600000368"),
+        )
+        for configured_tax_id, directory_tax_id in combinations:
+            with self.subTest(
+                configured_tax_id=configured_tax_id,
+                directory_tax_id=directory_tax_id,
+            ):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    root = Path(temp_dir)
+                    source_file = root / "pdf" / directory_tax_id / "nota.pdf"
+                    source_file.parent.mkdir(parents=True)
+                    source_file.write_bytes(b"pdf-original")
+                    config = write_config(
+                        root,
+                        pdf_enabled=True,
+                        tax_id=configured_tax_id,
+                    )
+                    extractor = FakePdfTextExtractor(
+                        "Data de Emissão: 15/01/2026"
+                    )
+
+                    result = PdfInvoiceRouter(
+                        config.pdf_router,
+                        config.units,
+                        extractor,
+                    ).route_all()
+
+                    self.assertEqual(result.moved, 1)
+                    self.assertEqual(result.failed, 0)
+                    self.assertFalse(source_file.exists())
+
+    def test_reuses_directories_that_contain_year_and_month_numbers(self) -> None:
+        """O modelo aceita textos livres ao redor do ano e do mês esperados."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source_file = root / "pdf" / "05029600000368" / "nota.pdf"
+            source_file.parent.mkdir(parents=True)
+            source_file.write_bytes(b"pdf-workcenter")
+            config = write_config(
+                root,
+                pdf_enabled=True,
+                pdf_destination_path=(
+                    "archive/WorkCenter/YYYY/Fis-Contábil/Empresas/"
+                    "AGIR 03 - Unidade Teste/MM/02.01. SERVICOS CONTRATADOS"
+                ),
             )
+            company_directory = (
+                root
+                / "archive"
+                / "WorkCenter"
+                / "Exercício fiscal 2026"
+                / "Fis-Contábil"
+                / "Empresas"
+                / "AGIR 03 - Unidade Teste"
+            )
+            existing_month = company_directory / "JUNHO - mês 06"
+            existing_month.mkdir(parents=True)
+            extractor = FakePdfTextExtractor("Data de Emissão: 15/06/2026")
+            router = PdfInvoiceRouter(config.pdf_router, config.units, extractor)
+
+            canonical = router.destination_for(
+                config.units[0], date(2026, 7, 15), "futura.pdf"
+            )
+            self.assertEqual(canonical.parents[1].name, "07")
+
+            result = router.route_all()
+
+            destination = (
+                existing_month
+                / "02.01. SERVICOS CONTRATADOS"
+                / "nota.pdf"
+            )
+            self.assertEqual(result.moved, 1)
+            self.assertEqual(destination.read_bytes(), b"pdf-workcenter")
+            self.assertFalse(source_file.exists())
+
+    def test_removes_source_when_identical_file_already_exists_at_destination(self) -> None:
+        """Uma tentativa posterior conclui uma movimentação interrompida."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source_file = root / "pdf" / "05029600000368" / "nota.pdf"
+            source_file.parent.mkdir(parents=True)
+            source_file.write_bytes(b"mesmo-conteudo")
+            config = write_config(
+                root,
+                pdf_enabled=True,
+                tax_id="05029600000368",
+            )
+            extractor = FakePdfTextExtractor("Data de Emissão: 15/01/2026")
+            router = PdfInvoiceRouter(config.pdf_router, config.units, extractor)
+            destination = router.destination_for(
+                config.units[0], date(2026, 1, 15), source_file.name
+            )
+            destination.parent.mkdir(parents=True)
+            destination.write_bytes(b"mesmo-conteudo")
+
+            result = router.route_all()
+
+            self.assertEqual(result.moved, 1)
+            self.assertFalse(source_file.exists())
+            self.assertEqual(destination.read_bytes(), b"mesmo-conteudo")
+
+    def test_rejects_ambiguous_year_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = write_config(root, pdf_enabled=True)
+            year_parent = root / "archive" / "AGIR"
+            (year_parent / "Ano 2026").mkdir(parents=True)
+            (year_parent / "Exercício 2026").mkdir()
+            router = PdfInvoiceRouter(config.pdf_router, config.units)
+
+            with self.assertRaisesRegex(PdfRoutingError, "Mais de uma pasta.*ano"):
+                router.destination_for(config.units[0], date(2026, 1, 15), "nota.pdf")
+
+    def test_ignores_unknown_folder_without_reading_cnpj_from_pdf(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source_file = root / "pdf" / "99999999999999" / "nota.pdf"
+            source_file.parent.mkdir(parents=True)
+            source_file.write_bytes(b"pdf-original")
+            config = write_config(root, pdf_enabled=True)
+            extractor = FakePdfTextExtractor(
+                error=PdfReadError("o CNPJ do PDF não deve ser analisado")
+            )
+
+            with self.assertLogs("taxlink_nfse.pdf_router", level="INFO") as logs:
+                result = PdfInvoiceRouter(
+                    config.pdf_router, config.units, extractor
+                ).route_all()
+
+            self.assertEqual(result.ignored, 1)
+            self.assertEqual(result.failed, 0)
+            self.assertEqual(extractor.paths, [])
+            self.assertTrue(source_file.is_file())
+            self.assertFalse((root / "archive").exists())
+            operation_log = "\n".join(logs.output)
+            self.assertIn(
+                f"[99999999999999] PDF ignorado: {source_file}", operation_log
+            )
+            self.assertIn("motivo=CNPJ da primeira pasta", operation_log)
 
     def test_logs_pdf_read_failure_and_continues(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            source_file = root / "pdf" / "PASTA U1" / "corrompido.pdf"
+            source_file = root / "pdf" / "05029600000368" / "corrompido.pdf"
             source_file.parent.mkdir(parents=True)
             source_file.write_bytes(b"not-a-pdf")
             config = write_config(root, pdf_enabled=True)
@@ -199,7 +314,7 @@ class PdfRouterTests(unittest.TestCase):
     def test_refuses_to_overwrite_different_destination(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            source_file = root / "pdf" / "PASTA U1" / "nota.pdf"
+            source_file = root / "pdf" / "05029600000368" / "nota.pdf"
             source_file.parent.mkdir(parents=True)
             source_file.write_bytes(b"novo-conteudo")
             config = write_config(root, pdf_enabled=True)
@@ -215,12 +330,34 @@ class PdfRouterTests(unittest.TestCase):
 
             self.assertEqual(result.failed, 1)
             self.assertEqual(destination.read_bytes(), b"conteudo-oficial-existente")
+            self.assertTrue(source_file.is_file())
 
-    def test_blocks_copy_when_final_directory_has_any_other_name(self) -> None:
+    def test_preserves_source_when_move_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source_file = root / "pdf" / "05029600000368" / "nota.pdf"
+            source_file.parent.mkdir(parents=True)
+            source_file.write_bytes(b"pdf-original")
+            config = write_config(root, pdf_enabled=True)
+            extractor = FakePdfTextExtractor("Data de Emissão: 15/01/2026")
+            router = PdfInvoiceRouter(config.pdf_router, config.units, extractor)
+
+            with patch(
+                "taxlink_nfse.pdf_router.shutil.move",
+                side_effect=OSError("destino indisponível"),
+            ):
+                result = router.route_all()
+
+            self.assertEqual(result.failed, 1)
+            self.assertEqual(result.moved, 0)
+            self.assertTrue(source_file.is_file())
+            self.assertIn("etapa=movimentacao_destino", result.errors[0])
+
+    def test_blocks_move_when_final_directory_has_any_other_name(self) -> None:
         """Nenhuma regressão pode contornar a pasta contábil fixa do destino."""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            source_file = root / "pdf" / "PASTA U1" / "nota.pdf"
+            source_file = root / "pdf" / "05029600000368" / "nota.pdf"
             source_file.parent.mkdir(parents=True)
             source_file.write_bytes(b"pdf-original")
             config = write_config(root, pdf_enabled=True)
@@ -231,10 +368,13 @@ class PdfRouterTests(unittest.TestCase):
                 result = router.route_all()
 
             wrong_destination = (
-                config.pdf_router.destination_root / "PASTA INCORRETA" / "nota.pdf"
+                config.units[0].pdf_destination_path.parent
+                / "PASTA INCORRETA"
+                / "nota.pdf"
             )
             self.assertEqual(result.failed, 1)
             self.assertFalse(wrong_destination.exists())
+            self.assertTrue(source_file.is_file())
             self.assertIn("pasta final deve ser exatamente", "\n".join(logs.output))
 
     def test_extracts_fields_from_common_pdf_text(self) -> None:
@@ -244,7 +384,6 @@ class PdfRouterTests(unittest.TestCase):
             "Data de Emissão: 31-12-2025"
         )
 
-        self.assertEqual(extract_cnpjs(text), ("05029600000368",))
         self.assertEqual(extract_company_name(text), "Empresa Ágil Ltda")
         self.assertEqual(extract_emission_date(text).isoformat(), "2025-12-31")
 

@@ -14,6 +14,7 @@ import os
 import sys
 import time
 from datetime import datetime, time as clock_time, timedelta
+from pathlib import Path
 
 from taxlink_nfse.config import AppConfig
 from taxlink_nfse.directory_importer import XmlDirectoryImporter
@@ -30,7 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Define os comandos administrativos e operacionais do TxLink."""
     parser = argparse.ArgumentParser(
         prog="taxlink-nfse",
-        description="Importa XMLs NFS-e, entrega ao MySQL e roteia os PDFs",
+        description="Importa XMLs NFS-e, entrega ao portal Contratos.net e roteia PDFs",
     )
     parser.add_argument(
         "--config",
@@ -41,14 +42,16 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init-db", help="Cria a tabela SQLite")
     commands.add_parser("import-xml", help="Importa/atualiza os XMLs do diretorio")
-    commands.add_parser("sync-mysql", help="Envia as linhas pendentes ao MySQL")
+    commands.add_parser(
+        "sync-mysql", help="Envia as linhas pendentes ao portal Contratos.net"
+    )
     commands.add_parser(
         "resync-mysql",
-        help="Marca todas as notas como pendentes e reenvia ao MySQL",
+        help="Marca todas as notas como pendentes e reenvia ao portal Contratos.net",
     )
-    commands.add_parser("route-pdf", help="Copia PDFs para a estrutura por competencia")
+    commands.add_parser("route-pdf", help="Move PDFs para a estrutura por competencia")
     commands.add_parser(
-        "once", help="Executa XML -> SQLite -> MySQL -> PDFs uma vez"
+        "once", help="Executa XML -> SQLite -> portal Contratos.net -> PDFs uma vez"
     )
     commands.add_parser("run", help="Executa o fluxo continuamente")
     commands.add_parser(
@@ -123,7 +126,7 @@ def run(argv: list[str] | None = None) -> int:
                 return 1 if result.failed else 0
             if args.command == "once":
                 result, failed = _run_cycle(config, repository)
-                print(json.dumps(result, ensure_ascii=False))
+                print(_format_cycle_summary(result, failed))
                 return 1 if failed else 0
             if args.command == "run":
                 _run_forever(config, repository)
@@ -145,7 +148,7 @@ def run(argv: list[str] | None = None) -> int:
 
 def _import_xml(config: AppConfig, repository: SqliteRepository):
     """Executa apenas a etapa diretório -> SQLite."""
-    return XmlDirectoryImporter(config.pipeline, config.units, repository).import_all()
+    return XmlDirectoryImporter(config.xml_router, config.units, repository).import_all()
 
 
 def _sync_mysql(config: AppConfig, repository: SqliteRepository):
@@ -154,14 +157,14 @@ def _sync_mysql(config: AppConfig, repository: SqliteRepository):
 
 
 def _route_pdfs(config: AppConfig):
-    """Executa apenas a cópia SAAM PDF -> estrutura oficial por competência."""
+    """Executa apenas a movimentação SAAM PDF -> estrutura oficial por competência."""
     return PdfInvoiceRouter(config.pdf_router, config.units).route_all()
 
 
 def _run_cycle(
     config: AppConfig, repository: SqliteRepository
 ) -> tuple[dict[str, object], bool]:
-    """Executa as quatro etapas, preservando o PDF mesmo se o MySQL falhar."""
+    """Executa as quatro etapas; o roteamento de PDFs independe do portal."""
     imported = _import_xml(config, repository)
     mysql_failed = False
     mysql_sent = 0
@@ -174,7 +177,9 @@ def _run_cycle(
         # PDFs. As linhas permanecem pendentes no SQLite para a próxima rodada.
         mysql_failed = True
         mysql_result = {"error": str(exc)}
-        logger.exception("Falha no envio MySQL; o roteamento de PDFs continuará")
+        logger.exception(
+            "Falha no envio ao portal Contratos.net; o roteamento de PDFs continuará"
+        )
 
     routed = _route_pdfs(config)
     result = {
@@ -186,25 +191,134 @@ def _run_cycle(
     if failed:
         logger.warning(
             "Ciclo com falhas: xml_erros=%d mysql_erro=%s pdf_erros=%d "
-            "importados=%d enviados=%d pdfs_copiados=%d",
+            "importados=%d enviados=%d pdfs_movidos=%d",
             imported.failed,
             mysql_failed,
             routed.failed,
             imported.inserted + imported.updated,
             mysql_sent,
-            routed.copied,
+            routed.moved,
         )
     else:
         logger.info(
             "Ciclo concluido: %d importados, %d XMLs inalterados, "
-            "%d enviados ao MySQL, %d PDFs copiados, %d PDFs inalterados",
+            "%d enviados ao portal Contratos.net, %d PDFs movidos",
             imported.inserted + imported.updated,
             imported.unchanged,
             mysql_sent,
-            routed.copied,
-            routed.unchanged,
+            routed.moved,
         )
     return result, failed
+
+
+def _format_cycle_summary(
+    result: dict[str, object],
+    failed: bool,
+    *,
+    next_daily_run: datetime | None = None,
+) -> str:
+    """Apresenta cada etapa em uma linha e preserva os detalhes das falhas."""
+    xml = dict(result.get("xml") or {})
+    portal = dict(result.get("mysql") or {})
+    pdf = dict(result.get("pdf") or {})
+
+    lines = ["Resumo da execução", ""]
+    lines.extend(_format_xml_summary(xml))
+    lines.extend(_format_portal_summary(portal))
+    lines.extend(_format_pdf_summary(pdf))
+    if next_daily_run is not None:
+        lines.append(_format_next_daily_run(next_daily_run))
+    lines.extend(("", f"Resultado final: {'FALHA' if failed else 'SUCESSO'}"))
+    return "\n".join(lines)
+
+
+def _format_unexpected_failure(
+    error: Exception,
+    *,
+    next_daily_run: datetime | None = None,
+) -> str:
+    """Mantém uma mensagem final legível quando o ciclo falha fora das etapas."""
+    lines = [
+        "Resumo da execução",
+        "",
+        "1 - [FALHA] Execução interrompida antes de concluir todas as etapas.",
+        f"    Erro: {error}",
+    ]
+    if next_daily_run is not None:
+        lines.append(_format_next_daily_run(next_daily_run))
+    lines.extend(("", "Resultado final: FALHA"))
+    return "\n".join(lines)
+
+
+def _format_next_daily_run(target: datetime) -> str:
+    """Formata o próximo agendamento como a quarta linha do resumo diário."""
+    return (
+        "4 - [AGENDADO] Próxima execução diária prevista para "
+        f"{target.isoformat(' ')}."
+    )
+
+
+def _format_xml_summary(result: dict[str, object]) -> list[str]:
+    if not result.get("enabled", True):
+        return ["1 - [DESATIVADO] XMLs: etapa não executada."]
+    failed = _result_count(result, "failed")
+    status = "FALHA" if failed else "SUCESSO"
+    imported = _result_count(result, "inserted") + _result_count(result, "updated")
+    unchanged = _result_count(result, "skipped") + _result_count(result, "unchanged")
+    line = (
+        f"1 - [{status}] XMLs: {_result_count(result, 'scanned')} lidos, "
+        f"{imported} importados, {unchanged} já processados ou inalterados, "
+        f"{failed} falhas."
+    )
+    details = _format_source_directory(result, "XMLs")
+    return [line, *details, *_format_error_details(result)]
+
+
+def _format_portal_summary(result: dict[str, object]) -> list[str]:
+    if "error" in result:
+        return [
+            "2 - [FALHA] Portal Contratos.net: nenhum envio confirmado nesta etapa.",
+            f"    Erro: {result['error']}",
+        ]
+    if not result.get("enabled", True):
+        return ["2 - [DESATIVADO] Portal Contratos.net: etapa não executada."]
+    return [
+        "2 - [SUCESSO] Portal Contratos.net: "
+        f"{_result_count(result, 'sent')} XMLs enviados, "
+        f"{_result_count(result, 'pending')} pendentes."
+    ]
+
+
+def _format_pdf_summary(result: dict[str, object]) -> list[str]:
+    if not result.get("enabled", True):
+        return ["3 - [DESATIVADO] PDFs: etapa não executada."]
+    failed = _result_count(result, "failed")
+    status = "FALHA" if failed else "SUCESSO"
+    line = (
+        f"3 - [{status}] PDFs: {_result_count(result, 'scanned')} lidos, "
+        f"{_result_count(result, 'moved')} movidos para o destino, "
+        f"{_result_count(result, 'ignored')} ignorados, {failed} falhas."
+    )
+    details = _format_source_directory(result, "PDFs")
+    return [line, *details, *_format_error_details(result)]
+
+
+def _format_source_directory(result: dict[str, object], document_type: str) -> list[str]:
+    """Exibe a origem somente para uma etapa habilitada e com caminho informado."""
+    directory = str(result.get("directory", "")).strip()
+    return [f"    Origem dos {document_type}: {directory}"] if directory else []
+
+
+def _format_error_details(result: dict[str, object]) -> list[str]:
+    errors = result.get("errors") or []
+    if not isinstance(errors, list):
+        return []
+    return [f"    Erro: {error}" for error in errors]
+
+
+def _result_count(result: dict[str, object], key: str) -> int:
+    """Normaliza contadores ausentes dos resultados parciais para zero."""
+    return int(result.get(key, 0) or 0)
 
 
 def _run_forever(config: AppConfig, repository: SqliteRepository) -> None:
@@ -213,33 +327,36 @@ def _run_forever(config: AppConfig, repository: SqliteRepository) -> None:
     dir_unavail_last_logged = 0.0
     while True:
         try:
-            result, _ = _run_cycle(config, repository)
+            result, failed = _run_cycle(config, repository)
+            print(_format_cycle_summary(result, failed))
             xml_result = result.get("xml", {})
-            dir_available = xml_result.get("directory_available", True)
-            now = time.monotonic()
-            if not dir_available and dir_was_available:
-                # Transição disponível → indisponível: log imediato.
-                logger.warning(
-                    "Diretorio de XML ficou indisponivel: %s",
-                    xml_result.get("directory", "?"),
-                )
-                dir_unavail_last_logged = now
-            elif not dir_available and (now - dir_unavail_last_logged) >= 3600:
-                # Ainda indisponível: repetir aviso no máximo a cada hora.
-                logger.warning(
-                    "Diretorio de XML continua indisponivel: %s",
-                    xml_result.get("directory", "?"),
-                )
-                dir_unavail_last_logged = now
-            elif dir_available and not dir_was_available:
-                # Transição indisponível → disponível: log imediato.
-                logger.info(
-                    "Diretorio de XML voltou a ficar disponivel: %s",
-                    xml_result.get("directory", "?"),
-                )
-            dir_was_available = dir_available
-        except Exception:
+            if xml_result.get("enabled", True):
+                dir_available = xml_result.get("directory_available", True)
+                now = time.monotonic()
+                if not dir_available and dir_was_available:
+                    # Transição disponível → indisponível: log imediato.
+                    logger.warning(
+                        "Diretorio de XML ficou indisponivel: %s",
+                        xml_result.get("directory", "?"),
+                    )
+                    dir_unavail_last_logged = now
+                elif not dir_available and (now - dir_unavail_last_logged) >= 3600:
+                    # Ainda indisponível: repetir aviso no máximo a cada hora.
+                    logger.warning(
+                        "Diretorio de XML continua indisponivel: %s",
+                        xml_result.get("directory", "?"),
+                    )
+                    dir_unavail_last_logged = now
+                elif dir_available and not dir_was_available:
+                    # Transição indisponível → disponível: log imediato.
+                    logger.info(
+                        "Diretorio de XML voltou a ficar disponivel: %s",
+                        xml_result.get("directory", "?"),
+                    )
+                dir_was_available = dir_available
+        except Exception as exc:
             logger.exception("Falha no ciclo do TaxLink")
+            print(_format_unexpected_failure(exc))
         # Mesmo quando um ciclo falha, o processo permanece vivo e tenta outra
         # vez. Isso permite recuperação automática após quedas de rede/MySQL.
         time.sleep(config.pipeline.scan_interval_seconds)
@@ -267,6 +384,10 @@ def _run_daily_attempt(
 ) -> bool:
     """Reserva e executa a tentativa do dia; retorna falso se ela já existia."""
     run_date = (now or datetime.now()).date()
+    next_daily_run = datetime.combine(
+        run_date + timedelta(days=1),
+        config.pipeline.daily_run_time,
+    )
     if not repository.claim_daily_run(run_date):
         logger.info("Execucao diaria de %s ja registrada; ciclo ignorado.", run_date)
         return False
@@ -281,11 +402,24 @@ def _run_daily_attempt(
             details=json.dumps({"error": str(exc)}, ensure_ascii=False),
         )
         logger.exception("Execucao diaria de %s falhou.", run_date)
+        print(
+            _format_unexpected_failure(
+                exc,
+                next_daily_run=next_daily_run,
+            )
+        )
     else:
         repository.finish_daily_run(
             run_date,
             succeeded=not failed,
             details=json.dumps(result, ensure_ascii=False),
+        )
+        print(
+            _format_cycle_summary(
+                result,
+                failed,
+                next_daily_run=next_daily_run,
+            )
         )
     return True
 
@@ -311,10 +445,14 @@ def _doctor(config: AppConfig, repository: SqliteRepository) -> int:
     else:
         failures.append(f"integridade do SQLite: {integrity}")
 
-    if config.pipeline.xml_directory.is_dir():
-        print(f"OK diretorio XML: {config.pipeline.xml_directory}")
+    if not config.xml_router.enabled:
+        print("AVISO importacao de XML desabilitada na configuracao")
+    elif config.xml_router.source_directory.is_dir():
+        print(f"OK diretorio XML: {config.xml_router.source_directory}")
     else:
-        failures.append(f"diretorio XML indisponivel: {config.pipeline.xml_directory}")
+        failures.append(
+            f"diretorio XML indisponivel: {config.xml_router.source_directory}"
+        )
 
     if config.pdf_router.enabled:
         if config.pdf_router.source_directory.is_dir():
@@ -323,22 +461,17 @@ def _doctor(config: AppConfig, repository: SqliteRepository) -> int:
             failures.append(
                 f"diretorio PDF indisponivel: {config.pdf_router.source_directory}"
             )
-        selected_profiles = {
-            unit.pdf_destination_profile
-            or config.pdf_router.default_destination_profile
+        destination_roots = {
+            _pdf_destination_static_root(unit.pdf_destination_path)
             for unit in config.units
-            if unit.enabled and unit.pdf_destination_folder
+            if unit.pdf_enabled and unit.pdf_destination_path is not None
         }
-        for profile_code in sorted(selected_profiles):
-            profile = config.pdf_router.profile_for(profile_code)
-            if profile.root.is_dir():
-                print(
-                    f"OK destino PDF [{profile.code}/{profile.layout}]: "
-                    f"{profile.root}"
-                )
+        for destination_root in sorted(destination_roots):
+            if destination_root.is_dir():
+                print(f"OK destino PDF: {destination_root}")
             else:
                 failures.append(
-                    f"destino PDF [{profile.code}] indisponivel: {profile.root}"
+                    f"destino PDF indisponivel: {destination_root}"
                 )
     else:
         print("AVISO roteamento de PDF desabilitado na configuracao")
@@ -381,6 +514,16 @@ def _doctor(config: AppConfig, repository: SqliteRepository) -> int:
     for failure in failures:
         print(f"FALHA {failure}", file=sys.stderr)
     return 1 if failures else 0
+
+
+def _pdf_destination_static_root(template: Path) -> Path:
+    """Retorna a parte do destino anterior ao primeiro marcador variável."""
+    current = Path(template.anchor)
+    for component in template.parts[1:]:
+        if component in {"YYYY", "MM"}:
+            break
+        current /= component
+    return current
 
 
 if __name__ == "__main__":

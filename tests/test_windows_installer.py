@@ -25,12 +25,21 @@ class WindowsInstallerTests(unittest.TestCase):
         pdf_directory.mkdir()
         return {
             "install_directory": str(root / "TxLink"),
+            "xml_enabled": True,
             "xml_directory": str(xml_directory),
             "daily_at": "02:30",
             "install_task": True,
             "pdf_enabled": True,
             "pdf_source_directory": str(pdf_directory),
-            "pdf_destination_root": str(root / "AGIR"),
+            "pdf_destination_path": str(
+                root
+                / "AGIR"
+                / "YYYY"
+                / "Empresas"
+                / "AGIR 03 - HUGOL 05.029.600 0003-68 - 333"
+                / "MM"
+                / "02.01. SERVICOS CONTRATADOS"
+            ),
             "mysql_enabled": True,
             "mysql_host": "mysql.local",
             "mysql_port": "3306",
@@ -38,18 +47,16 @@ class WindowsInstallerTests(unittest.TestCase):
             "mysql_username": "taxlink",
             "mysql_password": "segredo-nao-gravado",
             "mysql_table": "nf_importada",
-            "unit_code": "hugol",
             "system_unit_id": "7",
             "unit_tax_id": "05.029.600/0003-68",
             "unit_name": "HUGOL",
-            "pdf_source_aliases": "HUGOL, AGIR 03",
-            "pdf_destination_folder": "AGIR 03 - HUGOL 05.029.600 0003-68 - 333",
         }
 
     def test_builds_configuration_without_mysql_password(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            values = validate_values(self._raw(root))
+            raw = self._raw(root)
+            values = validate_values(raw)
             install_directory = values.install_directory
             install_directory.mkdir()
             config_path = install_directory / "config.toml"
@@ -61,13 +68,41 @@ class WindowsInstallerTests(unittest.TestCase):
             self.assertTrue(loaded.mysql.enabled)
             self.assertEqual(loaded.mysql.host, "mysql.local")
             self.assertEqual(loaded.units[0].tax_id, "05029600000368")
-            self.assertEqual(loaded.pipeline.xml_directory, root / "XML NFSE")
+            self.assertTrue(loaded.xml_router.enabled)
+            self.assertEqual(loaded.xml_router.source_directory, root / "XML NFSE")
             self.assertEqual(loaded.pipeline.daily_run_time.strftime("%H:%M"), "02:30")
             self.assertEqual(loaded.units[0].start_year, datetime.now().year)
             self.assertTrue(loaded.pdf_router.enabled)
+            self.assertTrue(loaded.units[0].xml_enabled)
+            self.assertTrue(loaded.units[0].pdf_enabled)
             self.assertEqual(loaded.pdf_router.source_directory, root / "PDF")
-            self.assertEqual(loaded.units[0].pdf_source_aliases, ("HUGOL", "AGIR 03"))
+            self.assertEqual(
+                loaded.units[0].pdf_destination_path,
+                Path(raw["pdf_destination_path"]),
+            )
             self.assertNotIn("segredo-nao-gravado", content)
+
+    def test_rejects_destination_without_period_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            raw = self._raw(root)
+            raw["pdf_destination_path"] = str(root / "AGIR" / "Empresa")
+
+            with self.assertRaisesRegex(ValueError, "YYYY.*MM"):
+                validate_values(raw)
+
+    def test_allows_missing_xml_directory_when_import_is_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            raw = self._raw(root)
+            raw["xml_enabled"] = False
+            raw["xml_directory"] = str(root / "XML INEXISTENTE")
+
+            values = validate_values(raw)
+
+            self.assertFalse(values.xml_enabled)
+            self.assertIn("[xml_router]", build_config(values))
+            self.assertIn("enabled = false", build_config(values))
 
     def test_system_unit_id_is_optional_for_cnpj_based_mapping(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

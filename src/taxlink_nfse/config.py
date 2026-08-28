@@ -4,9 +4,8 @@ Os caminhos relativos são resolvidos a partir da pasta do próprio arquivo. A
 senha MySQL não é aceita no TOML: somente o nome da variável de ambiente que a
 contém é persistido.
 
-O carregador aceita as chaves legadas do projeto e as chaves introduzidas na
-versão multiunidade. Isso permite atualizar uma instalação sem interromper o
-roteador PDF já implantado.
+Cada unidade informa um modelo completo de destino PDF. Os componentes ``YYYY``
+e ``MM`` são resolvidos pelo roteador conforme a data de emissão.
 """
 
 from __future__ import annotations
@@ -20,7 +19,6 @@ from typing import Any
 
 
 PDF_TARGET_DIRECTORY = "02.01. SERVICOS CONTRATADOS"
-PDF_DESTINATION_LAYOUTS = frozenset({"agir", "workcenter"})
 
 
 def normalize_tax_id(value: object) -> str:
@@ -47,105 +45,42 @@ def format_cnpj(value: object) -> str:
 
 @dataclass(frozen=True, slots=True)
 class PipelineConfig:
-    """Diretórios, periodicidade contínua e horário da execução diária."""
+    """Persistência, logs e periodicidade da execução."""
 
     database_path: Path
-    xml_directory: Path
     log_path: Path
     scan_interval_seconds: int
-    recursive: bool
     daily_run_time: clock_time = clock_time(hour=2)
 
 
 @dataclass(frozen=True, slots=True)
-class PdfDestinationProfile:
-    """Raiz e formato de diretórios usados por um grupo de empresas."""
-
-    code: str
-    root: Path
-    layout: str
-
-    @classmethod
-    def from_dict(
-        cls, data: dict[str, Any], base_dir: Path
-    ) -> "PdfDestinationProfile":
-        """Converte um ``[[pdf_router.destinations]]`` em perfil validado."""
-        code = str(data.get("code", "")).strip()
-        root_value = str(data.get("root", "")).strip()
-        layout = str(data.get("layout", "")).strip().casefold()
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", code):
-            raise ValueError(
-                "pdf_router.destinations.code deve começar com letra e conter "
-                "apenas letras, números, hífen ou underscore."
-            )
-        if not root_value:
-            raise ValueError(f"Perfil PDF {code}: root não pode ficar vazio.")
-        if layout not in PDF_DESTINATION_LAYOUTS:
-            allowed = ", ".join(sorted(PDF_DESTINATION_LAYOUTS))
-            raise ValueError(
-                f"Perfil PDF {code}: layout deve ser um destes: {allowed}."
-            )
-        return cls(code=code, root=_resolve_path(base_dir, root_value), layout=layout)
-
-
-@dataclass(frozen=True, slots=True)
-class PdfRouterConfig:
-    """Origem dos PDFs e perfis possíveis de destino contábil."""
+class XmlRouterConfig:
+    """Origem e modo de varredura dos XMLs produzidos pelo SAAM."""
 
     enabled: bool
     source_directory: Path
     recursive: bool
-    default_destination_profile: str
-    destination_profiles: tuple[PdfDestinationProfile, ...]
-
-    @property
-    def destination_root(self) -> Path:
-        """Mantém compatibilidade com consumidores do antigo destino único."""
-        return self.profile_for().root
-
-    @property
-    def destination_roots(self) -> tuple[Path, ...]:
-        """Retorna raízes únicas para diagnóstico de todos os perfis."""
-        roots: list[Path] = []
-        for profile in self.destination_profiles:
-            if profile.root not in roots:
-                roots.append(profile.root)
-        return tuple(roots)
-
-    def profile_for(self, code: str = "") -> PdfDestinationProfile:
-        """Resolve o perfil solicitado ou o perfil padrão da instalação."""
-        requested = (code or self.default_destination_profile).casefold()
-        matches = [
-            profile
-            for profile in self.destination_profiles
-            if profile.code.casefold() == requested
-        ]
-        if len(matches) != 1:
-            raise ValueError(f"Perfil de destino PDF não configurado: {code or requested}.")
-        return matches[0]
 
     def validate(self) -> None:
-        """Valida perfis e impede que um destino fique dentro da origem."""
-        profile_codes = [profile.code.casefold() for profile in self.destination_profiles]
-        if not profile_codes:
-            raise ValueError("pdf_router requer ao menos um perfil de destino.")
-        if len(profile_codes) != len(set(profile_codes)):
-            raise ValueError("Os codes dos perfis de destino PDF devem ser únicos.")
-        self.profile_for()
+        """Valida a origem somente quando a importação estiver habilitada."""
+        if self.enabled and not self.source_directory.is_absolute():
+            raise ValueError("xml_router.source_directory deve ser um caminho absoluto.")
+
+
+@dataclass(frozen=True, slots=True)
+class PdfRouterConfig:
+    """Origem e modo de varredura dos PDFs produzidos pelo SAAM."""
+
+    enabled: bool
+    source_directory: Path
+    recursive: bool
+
+    def validate(self) -> None:
+        """Valida a origem quando o roteamento estiver habilitado."""
         if not self.enabled:
             return
         if not self.source_directory.is_absolute():
             raise ValueError("pdf_router.source_directory deve ser um caminho absoluto.")
-        for profile in self.destination_profiles:
-            if not profile.root.is_absolute():
-                raise ValueError(f"Perfil PDF {profile.code}: root deve ser absoluto.")
-            if profile.root == self.source_directory or profile.root.is_relative_to(
-                self.source_directory
-            ):
-                raise ValueError(
-                    f"Perfil PDF {profile.code}: root não pode ficar dentro de "
-                    "source_directory."
-                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,61 +113,46 @@ class MysqlConfig:
 class UnitConfig:
     """Mapeia uma unidade fiscal e seus identificadores de pastas."""
 
-    code: str
     tax_id: str
     name: str
-    enabled: bool
+    xml_enabled: bool
+    pdf_enabled: bool
     system_unit_id: int | None = None
     start_year: int | None = None
-    destination_name: str = ""
-    pdf_source_aliases: tuple[str, ...] = ()
-    pdf_destination_folder: str = ""
-    pdf_destination_profile: str = ""
+    pdf_destination_path: Path | None = None
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "UnitConfig":
+    def from_dict(cls, data: dict[str, Any], base_dir: Path) -> "UnitConfig":
         """Converte e valida uma entrada ``[[units]]`` do TOML."""
-        code = str(data.get("code", "")).strip()
-        name = str(data.get("name", code)).strip()
-        aliases_raw = data.get("pdf_source_aliases") or []
-        if not isinstance(aliases_raw, list):
-            raise ValueError(
-                f"Unidade {code or '?'} requer pdf_source_aliases como uma lista."
-            )
-        aliases = tuple(str(item).strip() for item in aliases_raw if str(item).strip())
-
-        legacy_destination = str(data.get("pdf_destination_folder", "")).strip()
-        destination_name = str(
-            data.get("destination_name", legacy_destination or name)
-        ).strip()
-        pdf_destination = legacy_destination or destination_name
-        system_unit_id = _optional_positive_int(data, "system_unit_id", code)
+        tax_id = normalize_tax_id(data.get("tax_id"))
+        name = str(data.get("name", tax_id)).strip()
+        pdf_destination_value = str(data.get("pdf_destination_path", "")).strip()
+        pdf_destination_path = (
+            _resolve_path(base_dir, pdf_destination_value)
+            if pdf_destination_value
+            else None
+        )
+        unit_identifier = tax_id or "?"
+        system_unit_id = _optional_positive_int(
+            data, "system_unit_id", unit_identifier
+        )
+        legacy_enabled = bool(data.get("enabled", True))
 
         unit = cls(
-            code=code,
-            tax_id=normalize_tax_id(data.get("tax_id")),
+            tax_id=tax_id,
             name=name,
-            enabled=bool(data.get("enabled", True)),
+            xml_enabled=bool(data.get("xml_enabled", legacy_enabled)),
+            pdf_enabled=bool(data.get("pdf_enabled", legacy_enabled)),
             system_unit_id=system_unit_id,
-            start_year=_optional_four_digit_year(data, "start_year", code),
-            destination_name=destination_name,
-            pdf_source_aliases=aliases,
-            pdf_destination_folder=pdf_destination,
-            pdf_destination_profile=str(
-                data.get("pdf_destination_profile", "")
-            ).strip(),
+            start_year=_optional_four_digit_year(
+                data, "start_year", unit_identifier
+            ),
+            pdf_destination_path=pdf_destination_path,
         )
-        if not unit.code:
-            raise ValueError("Toda unidade requer um code estavel.")
         if not unit.tax_id:
-            raise ValueError(f"Unidade {unit.code} requer tax_id (CNPJ/CPF do tomador).")
-        _validate_directory_name(
-            unit.destination_name, f"Unidade {unit.code}: destination_name"
-        )
-        _validate_directory_name(
-            unit.pdf_destination_folder,
-            f"Unidade {unit.code}: pdf_destination_folder",
-        )
+            raise ValueError("Toda unidade requer tax_id (CNPJ/CPF do tomador).")
+        if unit.pdf_destination_path is not None:
+            _validate_pdf_destination_path(unit.pdf_destination_path, unit.tax_id)
         return unit
 
 
@@ -242,6 +162,7 @@ class AppConfig:
 
     source_path: Path
     pipeline: PipelineConfig
+    xml_router: XmlRouterConfig
     pdf_router: PdfRouterConfig
     mysql: MysqlConfig
     units: tuple[UnitConfig, ...]
@@ -262,7 +183,7 @@ class AppConfig:
 
         base_dir = source_path.parent
         pipeline_raw = dict(raw.get("pipeline") or {})
-        uses_network_pdf_section = "pdf_router" not in raw and "pdf_routing" in raw
+        xml_raw = dict(raw.get("xml_router") or {})
         pdf_raw = dict(raw.get("pdf_router") or raw.get("pdf_routing") or {})
         mysql_raw = dict(raw.get("mysql") or {})
         units_raw = raw.get("units") or []
@@ -274,64 +195,47 @@ class AppConfig:
                 base_dir,
                 str(pipeline_raw.get("database_path", "data/taxlink-nfse.sqlite3")),
             ),
-            xml_directory=_resolve_path(
-                base_dir, str(pipeline_raw.get("xml_directory", "xml"))
-            ),
             log_path=_resolve_path(
                 base_dir, str(pipeline_raw.get("log_path", "logs/taxlink-nfse.log"))
             ),
             scan_interval_seconds=_positive_int(
                 pipeline_raw, "scan_interval_seconds", 60
             ),
-            recursive=bool(pipeline_raw.get("recursive", True)),
             daily_run_time=_daily_time(pipeline_raw, "daily_run_time", "02:00"),
         )
 
-        target_subdirectory = str(
-            pdf_raw.get("target_subdirectory", PDF_TARGET_DIRECTORY)
-        ).strip()
-        if target_subdirectory != PDF_TARGET_DIRECTORY:
-            raise ValueError(
-                "A pasta final dos PDFs deve ser exatamente "
-                f"'{PDF_TARGET_DIRECTORY}'."
-            )
+        # Compatibilidade: instalações anteriores mantinham estas duas chaves
+        # em [pipeline]. A nova seção tem precedência quando estiver presente.
+        legacy_xml = "xml_router" not in raw
+        xml_router = XmlRouterConfig(
+            enabled=bool(xml_raw.get("enabled", True)),
+            source_directory=_resolve_path(
+                base_dir,
+                str(
+                    xml_raw.get(
+                        "source_directory",
+                        pipeline_raw.get("xml_directory", "xml")
+                        if legacy_xml
+                        else "xml",
+                    )
+                ),
+            ),
+            recursive=bool(
+                xml_raw.get(
+                    "recursive",
+                    pipeline_raw.get("recursive", True) if legacy_xml else True,
+                )
+            ),
+        )
+        xml_router.validate()
+
         default_source = r"C:\SAAM\PDF"
-        default_destination = "." if uses_network_pdf_section else r"X:\AGIR"
-        destination_root = _resolve_path(
-            base_dir, str(pdf_raw.get("destination_root", default_destination))
-        )
-        # A configuração nova tratava destination_root como drive (por exemplo,
-        # X:\). O roteador preservado recebe diretamente a raiz X:\AGIR.
-        if uses_network_pdf_section and destination_root.name.casefold() != "agir":
-            destination_root = destination_root / "AGIR"
-        profiles_raw = pdf_raw.get("destinations") or []
-        if not isinstance(profiles_raw, list):
-            raise ValueError(
-                "pdf_router.destinations deve ser uma lista de perfis [[...]]."
-            )
-        destination_profiles = tuple(
-            PdfDestinationProfile.from_dict(dict(item), base_dir)
-            for item in profiles_raw
-        )
-        # ``destination_root`` continua representando implicitamente o perfil
-        # AGIR para que instalações anteriores não precisem alterar o TOML.
-        if not any(
-            profile.code.casefold() == "agir" for profile in destination_profiles
-        ):
-            destination_profiles = (
-                PdfDestinationProfile("agir", destination_root, "agir"),
-                *destination_profiles,
-            )
         pdf_router = PdfRouterConfig(
             enabled=bool(pdf_raw.get("enabled", False)),
             source_directory=_resolve_path(
                 base_dir, str(pdf_raw.get("source_directory", default_source))
             ),
             recursive=bool(pdf_raw.get("recursive", True)),
-            default_destination_profile=str(
-                pdf_raw.get("default_destination_profile", "agir")
-            ).strip(),
-            destination_profiles=destination_profiles,
         )
         pdf_router.validate()
 
@@ -352,35 +256,50 @@ class AppConfig:
         )
         mysql.validate()
 
-        units = tuple(UnitConfig.from_dict(dict(item)) for item in units_raw)
-        codes = [unit.code.casefold() for unit in units]
+        if not xml_router.enabled and not pdf_router.enabled:
+            raise ValueError(
+                "Ao menos um serviço deve estar habilitado: xml_router ou pdf_router."
+            )
+
+        units = tuple(UnitConfig.from_dict(dict(item), base_dir) for item in units_raw)
         ids = [unit.system_unit_id for unit in units if unit.system_unit_id is not None]
-        tax_ids = [unit.tax_id for unit in units if unit.enabled]
-        if len(codes) != len(set(codes)):
-            raise ValueError("Os codes das unidades devem ser unicos.")
+        xml_tax_ids = [unit.tax_id for unit in units if unit.xml_enabled]
+        pdf_tax_ids = [unit.tax_id for unit in units if unit.pdf_enabled]
         if len(ids) != len(set(ids)):
             raise ValueError("Os system_unit_id informados devem ser unicos.")
-        if len(tax_ids) != len(set(tax_ids)):
-            raise ValueError("Os tax_id das unidades habilitadas devem ser unicos.")
-        for unit in units:
-            if unit.pdf_destination_profile:
-                try:
-                    pdf_router.profile_for(unit.pdf_destination_profile)
-                except ValueError as exc:
-                    raise ValueError(
-                        f"Unidade {unit.code}: {exc}"
-                    ) from exc
-        if not any(unit.enabled for unit in units):
-            raise ValueError("Ao menos uma unidade deve estar habilitada.")
-        if pdf_router.enabled and not any(
-            unit.enabled and unit.pdf_destination_folder for unit in units
-        ):
+        if len(xml_tax_ids) != len(set(xml_tax_ids)):
             raise ValueError(
-                "PDF router habilitado requer uma pasta de destino em ao menos uma unidade."
+                "Os tax_id das unidades habilitadas para XML devem ser unicos."
             )
+        if len(pdf_tax_ids) != len(set(pdf_tax_ids)):
+            raise ValueError(
+                "Os tax_id das unidades habilitadas para PDF devem ser unicos."
+            )
+        pdf_units = [unit for unit in units if unit.pdf_enabled]
+        for unit in pdf_units:
+            if unit.pdf_destination_path is None:
+                raise ValueError(
+                    f"Unidade {unit.tax_id}: pdf_enabled requer pdf_destination_path."
+                )
+        if not any(unit.xml_enabled or unit.pdf_enabled for unit in units):
+            raise ValueError(
+                "Ao menos uma unidade deve ter xml_enabled ou pdf_enabled habilitado."
+            )
+        if pdf_router.enabled:
+            for unit in pdf_units:
+                destination = unit.pdf_destination_path
+                assert destination is not None
+                if destination == pdf_router.source_directory or destination.is_relative_to(
+                    pdf_router.source_directory
+                ):
+                    raise ValueError(
+                        f"Unidade {unit.tax_id}: pdf_destination_path não pode ficar "
+                        "dentro de source_directory."
+                    )
         return cls(
             source_path=source_path,
             pipeline=pipeline,
+            xml_router=xml_router,
             pdf_router=pdf_router,
             mysql=mysql,
             units=units,
@@ -404,7 +323,7 @@ def _positive_int(data: dict[str, Any], key: str, default: int) -> int:
 
 
 def _optional_positive_int(
-    data: dict[str, Any], key: str, unit_code: str
+    data: dict[str, Any], key: str, unit_tax_id: str
 ) -> int | None:
     """Lê um inteiro positivo opcional, mantendo configs antigas compatíveis."""
     if key not in data or str(data[key]).strip() == "":
@@ -412,9 +331,9 @@ def _optional_positive_int(
     try:
         value = int(data[key])
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"Unidade {unit_code}: {key} deve ser inteiro.") from exc
+        raise ValueError(f"Unidade {unit_tax_id}: {key} deve ser inteiro.") from exc
     if value <= 0:
-        raise ValueError(f"Unidade {unit_code}: {key} deve ser maior que zero.")
+        raise ValueError(f"Unidade {unit_tax_id}: {key} deve ser maior que zero.")
     return value
 
 
@@ -428,7 +347,7 @@ def _daily_time(data: dict[str, Any], key: str, default: str) -> clock_time:
 
 
 def _optional_four_digit_year(
-    data: dict[str, Any], key: str, unit_code: str
+    data: dict[str, Any], key: str, unit_tax_id: str
 ) -> int | None:
     """Valida o ano inicial quando ele estiver presente na unidade."""
     if key not in data or str(data[key]).strip() == "":
@@ -436,7 +355,7 @@ def _optional_four_digit_year(
     text = str(data[key]).strip()
     if not re.fullmatch(r"[1-9]\d{3}", text):
         raise ValueError(
-            f"Unidade {unit_code}: {key} deve conter um ano com exatamente 4 digitos."
+            f"Unidade {unit_tax_id}: {key} deve conter um ano com exatamente 4 digitos."
         )
     return int(text)
 
@@ -449,14 +368,25 @@ def _port(value: object, key: str) -> int:
     return port
 
 
-def _validate_directory_name(value: str, key: str) -> None:
-    """Rejeita componentes que poderiam escapar da árvore de destino."""
-    if not value:
-        raise ValueError(f"{key} nao pode ficar vazio.")
-    if (
-        value in {".", ".."}
-        or Path(value).name != value
-        or any(char in value for char in '<>:"/\\|?*')
-        or value.endswith((" ", "."))
-    ):
-        raise ValueError(f"{key} deve ser apenas um nome de pasta valido.")
+def _validate_pdf_destination_path(path: Path, unit_tax_id: str) -> None:
+    """Exige um modelo absoluto, inequívoco e terminado na pasta contábil fixa."""
+    if not path.is_absolute():
+        raise ValueError(
+            f"Unidade {unit_tax_id}: pdf_destination_path deve ser absoluto."
+        )
+    parts = path.parts
+    if parts.count("YYYY") != 1 or parts.count("MM") != 1:
+        raise ValueError(
+            f"Unidade {unit_tax_id}: pdf_destination_path requer exatamente um "
+            "componente YYYY e um componente MM."
+        )
+    if parts.index("YYYY") >= parts.index("MM"):
+        raise ValueError(
+            f"Unidade {unit_tax_id}: YYYY deve aparecer antes de MM em "
+            "pdf_destination_path."
+        )
+    if path.name != PDF_TARGET_DIRECTORY:
+        raise ValueError(
+            f"Unidade {unit_tax_id}: pdf_destination_path deve terminar em "
+            f"'{PDF_TARGET_DIRECTORY}'."
+        )

@@ -47,39 +47,39 @@ def write_config(
     root: Path,
     *,
     mysql_enabled: bool = False,
+    xml_enabled: bool = True,
     pdf_enabled: bool = False,
+    unit_xml_enabled: bool | None = None,
+    unit_pdf_enabled: bool | None = None,
     start_year: int | None = 2026,
-    pdf_destination_profile: str = "",
+    tax_id: str = "05.029.600/0003-68",
+    pdf_destination_path: str = (
+        "archive/AGIR/YYYY/Empresas/AGIR 03 - Unidade Teste/MM/"
+        "02.01. SERVICOS CONTRATADOS"
+    ),
 ) -> AppConfig:
     """Cria um TOML temporário válido e devolve sua configuração carregada."""
     config_path = root / "config.toml"
+    unit_xml_enabled = xml_enabled if unit_xml_enabled is None else unit_xml_enabled
+    unit_pdf_enabled = pdf_enabled if unit_pdf_enabled is None else unit_pdf_enabled
     start_year_line = f"start_year = {start_year}" if start_year is not None else ""
-    profile_section = ""
-    unit_profile_line = ""
-    if pdf_destination_profile == "workcenter":
-        profile_section = """
-[[pdf_router.destinations]]
-code = "workcenter"
-root = "archive/WorkCenter"
-layout = "workcenter"
-"""
-        unit_profile_line = 'pdf_destination_profile = "workcenter"'
     config_path.write_text(
         f"""
 [pipeline]
 database_path = "data/test.sqlite3"
 log_path = "logs/test.log"
-xml_directory = "xml"
 scan_interval_seconds = 1
 daily_run_time = "02:00"
+
+[xml_router]
+enabled = {str(xml_enabled).lower()}
+source_directory = "xml"
 recursive = true
 
 [pdf_router]
 enabled = {str(pdf_enabled).lower()}
 source_directory = "pdf"
-destination_root = "archive/AGIR"
 recursive = true
-{profile_section}
 
 [mysql]
 enabled = {str(mysql_enabled).lower()}
@@ -91,14 +91,12 @@ table = "nf_importada"
 batch_size = 2
 
 [[units]]
-code = "u1"
 system_unit_id = 7
-tax_id = "05.029.600/0003-68"
+tax_id = "{tax_id}"
 name = "Unidade Teste"
-enabled = true
-pdf_source_aliases = ["PASTA U1"]
-pdf_destination_folder = "AGIR 03 - Unidade Teste"
-{unit_profile_line}
+xml_enabled = {str(unit_xml_enabled).lower()}
+pdf_enabled = {str(unit_pdf_enabled).lower()}
+pdf_destination_path = "{pdf_destination_path}"
 {start_year_line}
 """.strip(),
         encoding="utf-8",

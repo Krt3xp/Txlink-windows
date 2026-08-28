@@ -7,7 +7,7 @@ import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from taxlink_nfse.config import PipelineConfig, UnitConfig, normalize_tax_id
+from taxlink_nfse.config import UnitConfig, XmlRouterConfig, normalize_tax_id
 from taxlink_nfse.parser import NfseXmlParser, XmlParseError
 from taxlink_nfse.storage import SqliteRepository
 
@@ -16,6 +16,7 @@ from taxlink_nfse.storage import SqliteRepository
 class ImportResult:
     """Contadores de uma varredura, exibidos no terminal e gravados no log."""
     directory: str
+    enabled: bool = True
     directory_available: bool = True
     scanned: int = 0
     skipped: int = 0
@@ -29,6 +30,7 @@ class ImportResult:
     def as_dict(self) -> dict[str, object]:
         """Retorna uma estrutura serializável como JSON."""
         return {
+            "enabled": self.enabled,
             "directory": self.directory,
             "directory_available": self.directory_available,
             "scanned": self.scanned,
@@ -46,7 +48,7 @@ class XmlDirectoryImporter:
     """Processa todos os XMLs e associa cada documento à unidade correta."""
     def __init__(
         self,
-        config: PipelineConfig,
+        config: XmlRouterConfig,
         units: tuple[UnitConfig, ...],
         repository: SqliteRepository,
         parser: NfseXmlParser | None = None,
@@ -56,7 +58,7 @@ class XmlDirectoryImporter:
         # ``start_year`` foi adicionado depois das primeiras instalações. Uma
         # unidade sem esse campo continua ativa e é varrida sem corte por ano;
         # quando informado, o filtro otimizado é aplicado.
-        self.units = tuple(unit for unit in units if unit.enabled)
+        self.units = tuple(unit for unit in units if unit.xml_enabled)
         self.repository = repository
         self.parser = parser or NfseXmlParser()
         self.logger = logging.getLogger(__name__)
@@ -67,8 +69,10 @@ class XmlDirectoryImporter:
         Arquivos cuja assinatura já foi registrada são ignorados sem leitura.
         Um XML novo ou substituído é consolidado de forma idempotente.
         """
-        directory = self.config.xml_directory
-        result = ImportResult(directory=str(directory))
+        directory = self.config.source_directory
+        result = ImportResult(directory=str(directory), enabled=self.config.enabled)
+        if not self.config.enabled:
+            return result
         if not directory.is_dir():
             result.directory_available = False
             result.failed = 1
@@ -136,7 +140,6 @@ class XmlDirectoryImporter:
             if unit.start_year is None:
                 continue
             start_year = int(unit.start_year)
-            configured_unit_start_years[unit.code.casefold()] = start_year
             configured_unit_start_years[unit.tax_id] = start_year
         paths: list[Path] = []
         for current_directory, child_directories, filenames in os.walk(directory):
@@ -164,7 +167,7 @@ class XmlDirectoryImporter:
                 )[:2]
                 selected_years = set(eligible_years)
                 # Pastas que não representam ano são preservadas para manter
-                # compatibilidade com eventos organizados pelo code da unidade.
+                # compatibilidade com arquivos auxiliares da árvore da unidade.
                 child_directories[:] = [
                     name
                     for name in child_directories
@@ -186,21 +189,19 @@ class XmlDirectoryImporter:
                 return matches[0]
 
         # Eventos frequentemente não informam o tomador. Nesses casos aceitamos
-        # CNPJ (com ou sem pontuação) ou code em uma subpasta.
-        path_parts = {part.lower() for part in path.parts}
+        # CNPJ (com ou sem pontuação) em uma subpasta.
         path_tax_ids = {normalize_tax_id(part) for part in path.parts}
         path_matches = [
             unit
             for unit in self.units
-            if unit.code.lower() in path_parts
-            or unit.tax_id in path_tax_ids
+            if unit.tax_id in path_tax_ids
         ]
         if len(path_matches) == 1:
             return path_matches[0]
         if taker_tax_id:
             raise ValueError(f"Nenhuma unidade configurada para o tomador {taker_tax_id}.")
         raise ValueError(
-            "XML sem CNPJ do tomador; coloque-o em uma subpasta com o code da unidade."
+            "XML sem CNPJ do tomador; coloque-o em uma subpasta com o CNPJ da unidade."
         )
 
 
@@ -221,7 +222,8 @@ def _is_year_directory(directory_name: str) -> bool:
 
 
 def _unit_directory_key(directory_name: str) -> str:
-    """Normaliza o nome de pasta para comparar CNPJ sem máscara ou code."""
-    if len(directory_name) == 14 and directory_name.isdigit():
-        return normalize_tax_id(directory_name)
+    """Normaliza o nome de pasta para comparar o CNPJ da unidade."""
+    normalized = normalize_tax_id(directory_name)
+    if len(normalized) == 14 and normalized.isdigit():
+        return normalized
     return directory_name.casefold()

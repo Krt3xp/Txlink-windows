@@ -9,7 +9,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from taxlink_nfse.cli import _run_cycle, _run_daily_attempt, build_parser
+from taxlink_nfse.cli import (
+    _format_cycle_summary,
+    _run_cycle,
+    _run_daily_attempt,
+    build_parser,
+)
 from taxlink_nfse.storage import SqliteRepository
 from tests.helpers import write_config
 
@@ -49,9 +54,8 @@ class CliTests(unittest.TestCase):
         )
         routed = SimpleNamespace(
             failed=0,
-            copied=1,
-            unchanged=0,
-            as_dict=lambda: {"copied": 1},
+            moved=1,
+            as_dict=lambda: {"moved": 1},
         )
 
         def import_xml(*_args):
@@ -76,7 +80,94 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(calls, ["xml", "mysql", "pdf"])
         self.assertTrue(failed)
-        self.assertEqual(result["pdf"], {"copied": 1})
+        self.assertEqual(result["pdf"], {"moved": 1})
+
+    def test_cycle_can_run_with_only_pdf_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = write_config(root, xml_enabled=False, pdf_enabled=True)
+            config.pdf_router.source_directory.mkdir()
+            repository = SqliteRepository(config.pipeline.database_path)
+            repository.initialize()
+
+            result, failed = _run_cycle(config, repository)
+
+            self.assertFalse(failed)
+            self.assertFalse(result["xml"]["enabled"])
+            self.assertFalse(result["mysql"]["enabled"])
+            self.assertTrue(result["pdf"]["enabled"])
+
+    def test_formats_successful_cycle_as_numbered_lines(self) -> None:
+        summary = _format_cycle_summary(
+            {
+                "xml": {
+                    "enabled": True,
+                    "directory": r"C:\SAAM\XML\XML NFSE",
+                    "scanned": 8,
+                    "inserted": 3,
+                    "updated": 1,
+                    "skipped": 3,
+                    "unchanged": 1,
+                    "failed": 0,
+                },
+                "mysql": {"enabled": True, "sent": 4, "pending": 0},
+                "pdf": {
+                    "enabled": True,
+                    "directory": r"C:\SAAM\PDF",
+                    "scanned": 6,
+                    "moved": 4,
+                    "ignored": 1,
+                    "failed": 0,
+                },
+            },
+            False,
+            next_daily_run=datetime(2026, 8, 27, 4, 0),
+        )
+
+        lines = summary.splitlines()
+        self.assertIn("1 - [SUCESSO] XMLs: 8 lidos, 4 importados", lines[2])
+        self.assertEqual(lines[3], r"    Origem dos XMLs: C:\SAAM\XML\XML NFSE")
+        self.assertIn(
+            "2 - [SUCESSO] Portal Contratos.net: 4 XMLs enviados", lines[4]
+        )
+        self.assertIn("3 - [SUCESSO] PDFs: 6 lidos, 4 movidos", lines[5])
+        self.assertEqual(lines[6], r"    Origem dos PDFs: C:\SAAM\PDF")
+        self.assertEqual(
+            lines[7],
+            "4 - [AGENDADO] Próxima execução diária prevista para "
+            "2026-08-27 04:00:00.",
+        )
+        self.assertEqual(lines[-1], "Resultado final: SUCESSO")
+
+    def test_formats_failures_and_disabled_steps(self) -> None:
+        summary = _format_cycle_summary(
+            {
+                "xml": {
+                    "enabled": False,
+                    "directory": r"C:\SAAM\XML\XML NFSE",
+                },
+                "mysql": {"error": "portal indisponível"},
+                "pdf": {
+                    "enabled": True,
+                    "directory": r"C:\SAAM\PDF",
+                    "scanned": 2,
+                    "moved": 1,
+                    "ignored": 0,
+                    "failed": 1,
+                    "errors": ["nota.pdf: destino indisponível"],
+                },
+            },
+            True,
+        )
+
+        self.assertIn("1 - [DESATIVADO] XMLs", summary)
+        self.assertNotIn("Origem dos XMLs", summary)
+        self.assertIn("2 - [FALHA] Portal Contratos.net", summary)
+        self.assertIn("Erro: portal indisponível", summary)
+        self.assertIn("3 - [FALHA] PDFs", summary)
+        self.assertIn(r"Origem dos PDFs: C:\SAAM\PDF", summary)
+        self.assertIn("Erro: nota.pdf: destino indisponível", summary)
+        self.assertTrue(summary.endswith("Resultado final: FALHA"))
 
     def test_daily_attempt_runs_only_once_after_restart(self) -> None:
         """Duas entradas no mesmo dia compartilham a reserva persistente."""

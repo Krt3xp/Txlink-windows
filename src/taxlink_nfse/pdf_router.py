@@ -1,8 +1,8 @@
 """Extração e roteamento dos PDFs de NFS-e produzidos pelo SAAM.
 
-O arquivo de origem nunca é movido, alterado ou excluído. O roteador preserva o
-nome original e recusa sobrescrever um destino com conteúdo diferente, evitando
-perda silenciosa quando duas notas chegam com o mesmo nome de arquivo.
+O roteador move cada arquivo para seu destino oficial e recusa sobrescrever um
+destino com conteúdo diferente. Se a movimentação falhar, o PDF permanece na
+origem para uma tentativa posterior.
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ import hashlib
 import logging
 import re
 import shutil
-import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -22,20 +21,6 @@ from taxlink_nfse.config import PdfRouterConfig, UnitConfig, normalize_tax_id
 
 
 TARGET_DIRECTORY = "02.01. SERVICOS CONTRATADOS"
-WORKCENTER_MONTH_NAMES = (
-    "JANEIRO",
-    "FEVEREIRO",
-    "MARÇO",
-    "ABRIL",
-    "MAIO",
-    "JUNHO",
-    "JULHO",
-    "AGOSTO",
-    "SETEMBRO",
-    "OUTUBRO",
-    "NOVEMBRO",
-    "DEZEMBRO",
-)
 
 
 class PdfReadError(ValueError):
@@ -70,8 +55,7 @@ class PdfRouteResult:
     directory: str
     directory_available: bool = True
     scanned: int = 0
-    copied: int = 0
-    unchanged: int = 0
+    moved: int = 0
     ignored: int = 0
     failed: int = 0
     errors: list[str] = field(default_factory=list)
@@ -83,8 +67,7 @@ class PdfRouteResult:
             "directory": self.directory,
             "directory_available": self.directory_available,
             "scanned": self.scanned,
-            "copied": self.copied,
-            "unchanged": self.unchanged,
+            "moved": self.moved,
             "ignored": self.ignored,
             "failed": self.failed,
             "errors": self.errors,
@@ -113,7 +96,7 @@ class PdfTextExtractor:
 
 
 class PdfInvoiceRouter:
-    """Identifica a unidade, extrai a competência e copia PDFs para o arquivo oficial."""
+    """Identifica a unidade pela pasta, extrai a competência e move o PDF."""
 
     def __init__(
         self,
@@ -126,8 +109,9 @@ class PdfInvoiceRouter:
         self.units = tuple(
             unit
             for unit in units
-            if unit.enabled and unit.pdf_destination_folder
+            if unit.pdf_enabled and unit.pdf_destination_path is not None
         )
+        self.disabled_pdf_units = tuple(unit for unit in units if not unit.pdf_enabled)
         self.extractor = extractor or PdfTextExtractor()
         self.logger = logging.getLogger(__name__)
 
@@ -162,13 +146,11 @@ class PdfInvoiceRouter:
             result.scanned += 1
             try:
                 outcome = self._route_one(path)
-                if outcome == "copied":
-                    result.copied += 1
-                elif outcome == "unchanged":
-                    result.unchanged += 1
+                if outcome == "moved":
+                    result.moved += 1
                 else:
-                    # Uma unidade não mapeada não é erro operacional: a regra
-                    # solicitada é deixar o PDF totalmente intocado na origem.
+                    # Uma unidade desabilitada ou não mapeada não é erro
+                    # operacional; o PDF permanece intocado na origem.
                     result.ignored += 1
             except PdfProcessingError as exc:
                 result.failed += 1
@@ -183,27 +165,38 @@ class PdfInvoiceRouter:
         return result
 
     def _route_one(self, source_path: Path) -> str:
-        """Roteia um arquivo, priorizando a primeira pasta sobre o CNPJ do PDF."""
-        try:
-            text = self.extractor.read_text(source_path)
-        except Exception as exc:
-            raise PdfProcessingError("leitura_pdf", exc) from exc
-
+        """Roteia um arquivo usando exclusivamente o CNPJ da primeira pasta."""
         try:
             unit = self._unit_from_first_directory(source_path)
         except Exception as exc:
             raise PdfProcessingError("identificacao_unidade", exc) from exc
+        disabled_unit = self._disabled_unit_from_first_directory(source_path)
+        if unit is None and disabled_unit is not None:
+            self.logger.info(
+                "[%s] PDF ignorado: %s | motivo=roteamento de PDF desabilitado "
+                "para a empresa",
+                disabled_unit.tax_id,
+                source_path,
+            )
+            return "ignored"
+
         if unit is None:
-            try:
-                unit = self._unit_from_tax_ids(extract_cnpjs(text))
-            except Exception as exc:
-                raise PdfProcessingError("identificacao_unidade", exc) from exc
-            if unit is None:
-                self.logger.info(
-                    "status=IGNORADO motivo=unidade_nao_configurada arquivo=%s",
-                    source_path,
-                )
-                return "ignored"
+            relative = source_path.relative_to(self.config.source_directory)
+            folder_identifier = (
+                relative.parts[0] if len(relative.parts) >= 2 else "ausente"
+            )
+            self.logger.info(
+                "[%s] PDF ignorado: %s | motivo=CNPJ da primeira pasta não "
+                "corresponde a nenhuma empresa configurada",
+                folder_identifier,
+                source_path,
+            )
+            return "ignored"
+
+        try:
+            text = self.extractor.read_text(source_path)
+        except Exception as exc:
+            raise PdfProcessingError("leitura_pdf", exc) from exc
 
         try:
             document = PdfDocumentData(
@@ -212,44 +205,58 @@ class PdfInvoiceRouter:
             )
         except Exception as exc:
             raise PdfProcessingError("extracao_data_emissao", exc) from exc
-        profile = self.config.profile_for(unit.pdf_destination_profile)
         destination = self.destination_for(unit, document.issued_on, source_path.name)
         try:
-            _prepare_destination_directory(destination)
+            created_directories = _prepare_destination_directory(destination)
+            for created_directory in created_directories:
+                self.logger.info(
+                    "[%s] Pasta criada com sucesso: %s",
+                    unit.tax_id,
+                    created_directory,
+                )
             if destination.exists():
                 if _same_file_content(source_path, destination):
-                    self.logger.info(
-                        "status=IGNORADO motivo=arquivo_ja_existente arquivo=%s "
-                        "origem=%s destino=%s unidade=%s cnpj=%s perfil=%s "
-                        "data_emissao=%s",
-                        source_path.name,
+                    source_path.unlink()
+                    self._log_success_paths(
+                        unit,
                         source_path,
                         destination,
-                        unit.code,
-                        unit.tax_id,
-                        profile.code,
-                        document.issued_on.isoformat(),
+                        document,
+                        reason="destino_identico_origem_removida",
                     )
-                    return "unchanged"
+                    return "moved"
                 raise PdfRoutingError(
                     f"Destino já existe com conteúdo diferente: {destination}"
                 )
-            shutil.copy2(source_path, destination)
+            shutil.move(source_path, destination)
         except Exception as exc:
-            raise PdfProcessingError("copia_destino", exc) from exc
-        self.logger.info(
-            "status=SUCESSO arquivo=%s origem=%s destino=%s unidade=%s cnpj=%s "
-            "perfil=%s razao_social=%s data_emissao=%s",
-            source_path.name,
-            source_path,
-            destination,
-            unit.code,
-            unit.tax_id,
-            profile.code,
-            document.company_name or "não identificada",
-            document.issued_on.isoformat(),
+            raise PdfProcessingError("movimentacao_destino", exc) from exc
+        self._log_success_paths(unit, source_path, destination, document)
+        return "moved"
+
+    def _log_success_paths(
+        self,
+        unit: UnitConfig,
+        source_path: Path,
+        destination: Path,
+        document: PdfDocumentData,
+        reason: str | None = None,
+    ) -> None:
+        """Registra origem e destino em linhas separadas, ambas identificadas pelo CNPJ."""
+        self.logger.info("[%s] Origem do PDF: %s", unit.tax_id, source_path)
+        details = (
+            f"status=SUCESSO razao_social="
+            f"{document.company_name or 'não identificada'} "
+            f"data_emissao={document.issued_on.isoformat()}"
         )
-        return "copied"
+        if reason:
+            details += f" motivo={reason}"
+        self.logger.info(
+            "[%s] Destino do PDF: %s | %s",
+            unit.tax_id,
+            destination,
+            details,
+        )
 
     def _unit_from_first_directory(self, path: Path) -> UnitConfig | None:
         """Usa somente a primeira pasta relativa à origem, conforme a regra do SAAM."""
@@ -257,49 +264,56 @@ class PdfInvoiceRouter:
         if len(relative.parts) < 2:
             return None
         identifier = relative.parts[0]
-        matches = [unit for unit in self.units if _unit_matches_alias(unit, identifier)]
+        matches = [unit for unit in self.units if _unit_matches_tax_id(unit, identifier)]
         if len(matches) > 1:
             raise PdfRoutingError(
                 f"Primeira pasta identifica mais de uma unidade: {identifier}"
             )
         return matches[0] if matches else None
 
-    def _unit_from_tax_ids(self, tax_ids: tuple[str, ...]) -> UnitConfig | None:
-        """Compara todos os CNPJs do documento somente quando a pasta não resolveu."""
-        matches = [unit for unit in self.units if unit.tax_id in tax_ids]
-        if len(matches) > 1:
-            raise PdfRoutingError("PDF contém CNPJs de mais de uma unidade configurada.")
-        return matches[0] if matches else None
+    def _disabled_unit_from_first_directory(self, path: Path) -> UnitConfig | None:
+        """Retorna a unidade cuja árvore está com o roteamento de PDF desabilitado."""
+        relative = path.relative_to(self.config.source_directory)
+        if len(relative.parts) < 2:
+            return None
+        identifier = relative.parts[0]
+        return next(
+            (
+                unit
+                for unit in self.disabled_pdf_units
+                if _unit_matches_tax_id(unit, identifier)
+            ),
+            None,
+        )
 
     def destination_for(self, unit: UnitConfig, issued_on: date, filename: str) -> Path:
-        """Monta o caminho conforme o perfil contábil escolhido pela unidade."""
-        profile = self.config.profile_for(unit.pdf_destination_profile)
-        year_directory = profile.root / f"Ano {issued_on.year:04d}"
-        if profile.layout == "agir":
-            company_directory = (
-                year_directory / "Empresas" / unit.pdf_destination_folder
-            )
-            month_directory = company_directory / f"{issued_on.month:02d}"
-        elif profile.layout == "workcenter":
-            company_directory = (
-                year_directory
-                / "Fis-Contábil"
-                / "Empresas"
-                / unit.pdf_destination_folder
-            )
-            month_directory = _workcenter_month_directory(
-                company_directory, issued_on.month
-            )
-        else:  # Proteção adicional caso um objeto seja construído sem o loader.
+        """Resolve ``YYYY`` e ``MM`` no modelo de destino da unidade."""
+        template = unit.pdf_destination_path
+        if template is None:
             raise PdfRoutingError(
-                f"Layout de destino PDF não suportado: {profile.layout}"
+                f"Unidade {unit.tax_id} não possui pdf_destination_path."
             )
-        return month_directory / TARGET_DIRECTORY / filename
+        current = Path(template.anchor)
+        for component in template.parts[1:]:
+            if component == "YYYY":
+                current = _matching_period_directory(
+                    current,
+                    rf"(?<!\d){issued_on.year:04d}(?!\d)",
+                    f"Ano {issued_on.year:04d}",
+                    "ano",
+                )
+            elif component == "MM":
+                current = _matching_period_directory(
+                    current,
+                    rf"(?<!\d){issued_on.month:02d}(?!\d)",
+                    f"{issued_on.month:02d}",
+                    "mês",
+                )
+            else:
+                current /= component
+        return current / filename
 
 
-_CNPJ_PATTERN = re.compile(
-    r"(?<!\d)(\d{2}[.\s/-]*\d{3}[.\s/-]*\d{3}[.\s/-]*\d{4}[.\s/-]*\d{2})(?!\d)"
-)
 _EMISSION_PATTERN = re.compile(
     r"(?:data(?:\s*(?:e|/)\s*hora)?\s+(?:da|de)\s+emiss[aã]o"
     r"(?:\s+(?:da\s+NFS-?e|do\s+documento(?:\s+fiscal)?))?|"
@@ -313,16 +327,6 @@ _COMPANY_PATTERN = re.compile(
     r"\s*:?\s*(?P<value>.*)$",
     re.IGNORECASE,
 )
-
-
-def extract_cnpjs(text: str) -> tuple[str, ...]:
-    """Devolve CNPJs únicos, normalizados e na ordem em que aparecem."""
-    found: list[str] = []
-    for match in _CNPJ_PATTERN.finditer(text):
-        tax_id = normalize_tax_id(match.group(1))
-        if len(tax_id) == 14 and tax_id not in found:
-            found.append(tax_id)
-    return tuple(found)
 
 
 def extract_emission_date(text: str) -> date:
@@ -355,47 +359,39 @@ def extract_company_name(text: str) -> str:
     return ""
 
 
-def _unit_matches_alias(unit: UnitConfig, identifier: str) -> bool:
-    """Compara pasta com aliases explícitos e identificadores já existentes."""
+def _unit_matches_tax_id(unit: UnitConfig, identifier: str) -> bool:
+    """Compara a primeira pasta da origem com o CNPJ configurado da unidade."""
     folder_tax_id = normalize_tax_id(identifier)
-    if folder_tax_id.isdigit() and len(folder_tax_id) == 14:
-        return folder_tax_id == unit.tax_id
-    candidate = _identifier_key(identifier)
-    aliases = (unit.code, unit.name, *unit.pdf_source_aliases)
-    return candidate in {_identifier_key(alias) for alias in aliases if alias}
+    return (
+        folder_tax_id.isdigit()
+        and len(folder_tax_id) == 14
+        and folder_tax_id == normalize_tax_id(unit.tax_id)
+    )
 
 
-def _identifier_key(value: str) -> str:
-    """Normaliza acentos, caixa e pontuação usados em nomes de pastas."""
-    decomposed = unicodedata.normalize("NFKD", value)
-    ascii_value = "".join(char for char in decomposed if not unicodedata.combining(char))
-    return " ".join(re.findall(r"[A-Za-z0-9]+", ascii_value.casefold()))
-
-
-def _workcenter_month_directory(company_directory: Path, month: int) -> Path:
-    """Reutiliza a pasta mensal existente apesar de variações de espaçamento."""
-    month_name = WORKCENTER_MONTH_NAMES[month - 1]
-    canonical_name = f"{month:02d} - {month_name}"
-    if not company_directory.is_dir():
-        return company_directory / canonical_name
+def _matching_period_directory(
+    parent: Path,
+    pattern: str,
+    canonical_name: str,
+    period_label: str,
+) -> Path:
+    """Reutiliza uma pasta direta que contenha o ano ou mês como número isolado."""
+    if not parent.is_dir():
+        return parent / canonical_name
     try:
-        matches = [
+        matches = sorted(
             child
-            for child in company_directory.iterdir()
-            if child.is_dir()
-            and _identifier_key(child.name) == _identifier_key(canonical_name)
-        ]
-    except OSError as exc:
-        raise PdfRoutingError(
-            f"Não foi possível consultar os meses de {company_directory}: {exc}"
-        ) from exc
-    if len(matches) > 1:
-        names = ", ".join(sorted(path.name for path in matches))
-        raise PdfRoutingError(
-            f"Mais de uma pasta corresponde ao mês {month:02d} em "
-            f"{company_directory}: {names}"
+            for child in parent.iterdir()
+            if child.is_dir() and re.search(pattern, child.name)
         )
-    return matches[0] if matches else company_directory / canonical_name
+    except OSError as exc:
+        raise PdfRoutingError(f"Não foi possível listar {parent}: {exc}") from exc
+    if len(matches) > 1:
+        raise PdfRoutingError(
+            f"Mais de uma pasta representa o {period_label}: "
+            + ", ".join(str(path) for path in matches)
+        )
+    return matches[0] if matches else parent / canonical_name
 
 
 def _same_file_content(left: Path, right: Path) -> bool:
@@ -405,26 +401,36 @@ def _same_file_content(left: Path, right: Path) -> bool:
     return _sha256(left) == _sha256(right)
 
 
-def _prepare_destination_directory(destination: Path) -> None:
-    """Autoriza a cópia somente na pasta final contábil definida pelo projeto.
+def _prepare_destination_directory(destination: Path) -> tuple[Path, ...]:
+    """Autoriza a movimentação somente na pasta final contábil definida pelo projeto.
 
     A primeira verificação ocorre antes de criar diretórios. A segunda usa o
     caminho real depois da criação e também bloqueia junctions ou links que
-    redirecionem a pasta fixa para um diretório com outro nome.
+    redirecionem a pasta fixa para um diretório com outro nome. O retorno contém
+    somente os diretórios que não existiam antes desta operação.
     """
     target_directory = destination.parent
     if target_directory.name != TARGET_DIRECTORY:
         raise PdfRoutingError(
-            "Cópia bloqueada: a pasta final deve ser exatamente "
+            "Movimentação bloqueada: a pasta final deve ser exatamente "
             f"'{TARGET_DIRECTORY}', recebido '{target_directory.name}'."
         )
+    missing_directories: list[Path] = []
+    current = target_directory
+    while not current.exists():
+        missing_directories.append(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
     target_directory.mkdir(parents=True, exist_ok=True)
     resolved_directory = target_directory.resolve(strict=True)
     if resolved_directory.name != TARGET_DIRECTORY:
         raise PdfRoutingError(
-            "Cópia bloqueada: o caminho real da pasta final não termina em "
+            "Movimentação bloqueada: o caminho real da pasta final não termina em "
             f"'{TARGET_DIRECTORY}': {resolved_directory}"
         )
+    return tuple(reversed(missing_directories))
 
 
 def _sha256(path: Path) -> str:

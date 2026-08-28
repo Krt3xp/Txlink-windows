@@ -1,45 +1,163 @@
 @echo off
-setlocal EnableExtensions
 
-rem Salve uma copia deste arquivo com extensao .bat para executa-lo.
-rem Ele cria/ativa o ambiente virtual e instala o projeto em modo editavel.
-set "PROJECT_ROOT=%~dp0"
-set "VENV_DIR=%PROJECT_ROOT%.venv"
-set "VENV_PYTHON=%VENV_DIR%\Scripts\python.exe"
+rem Abre uma janela CMD dedicada e executa a configuracao dentro dela.
+if /i "%~1"=="--run" goto RUN_SETUP
+start "TxLink - Ambiente de Desenvolvimento" cmd.exe /D /K call "%~f0" --run
+exit /b 0
 
-if not exist "%PROJECT_ROOT%pyproject.toml" (
-    echo ERRO: execute este arquivo a partir da raiz do TxLink.
-    exit /b 1
-)
+:RUN_SETUP
+title TxLink - Ambiente de Desenvolvimento
 
-where python.exe >nul 2>&1
-if errorlevel 1 (
-    echo ERRO: Python nao encontrado no PATH.
-    exit /b 1
-)
-
-if not exist "%VENV_PYTHON%" (
-    echo Criando o ambiente virtual .venv...
-    python -m venv "%VENV_DIR%"
-    if errorlevel 1 exit /b 1
-)
-
-call "%VENV_DIR%\Scripts\activate.bat"
-if errorlevel 1 exit /b 1
-
-"%VENV_PYTHON%" -m pip install --upgrade pip
-if errorlevel 1 exit /b 1
-"%VENV_PYTHON%" -m pip install -e "%PROJECT_ROOT%"
-if errorlevel 1 exit /b 1
-
-if not exist "%PROJECT_ROOT%config.toml" (
-    copy "%PROJECT_ROOT%config.example.toml" "%PROJECT_ROOT%config.toml" >nul
-)
-if not exist "%PROJECT_ROOT%data" mkdir "%PROJECT_ROOT%data"
-if not exist "%PROJECT_ROOT%logs" mkdir "%PROJECT_ROOT%logs"
+set "SCRIPT_DIR=%~dp0"
+set "PROJECT_ROOT="
+set "PARENT_DIR="
 
 echo.
-echo Ambiente de desenvolvimento pronto em %PROJECT_ROOT%
-echo Configure TAXLINK_MYSQL_PASSWORD manualmente quando o MySQL for habilitado.
-echo Nenhuma senha padrao e gravada por este script.
-cmd.exe /K
+echo ========================================
+echo   TxLink - Ambiente de Desenvolvimento
+echo ========================================
+echo.
+
+rem Localiza o repositorio quando o BAT esta na raiz do projeto.
+if exist "%SCRIPT_DIR%.git\" set "PROJECT_ROOT=%SCRIPT_DIR:~0,-1%"
+if defined PROJECT_ROOT goto PROJECT_FOUND
+
+rem Localiza o repositorio quando o BAT esta ao lado da pasta Txlink-windows.
+if exist "%SCRIPT_DIR%Txlink-windows\.git\" set "PROJECT_ROOT=%SCRIPT_DIR%Txlink-windows"
+if defined PROJECT_ROOT goto PROJECT_FOUND
+
+rem Tambem permite executar o BAT de uma subpasta localizada na raiz do projeto.
+for %%I in ("%SCRIPT_DIR%..") do set "PARENT_DIR=%%~fI"
+if exist "%PARENT_DIR%\.git\" set "PROJECT_ROOT=%PARENT_DIR%"
+if defined PROJECT_ROOT goto PROJECT_FOUND
+
+echo ERRO: Projeto nao encontrado.
+echo Execute BaixarProjeto.bat antes de configurar o ambiente.
+goto SETUP_ERROR
+
+:PROJECT_FOUND
+echo Projeto localizado em:
+echo %PROJECT_ROOT%
+echo.
+
+where python >nul 2>&1
+if errorlevel 1 goto PYTHON_NOT_FOUND
+
+set "VENV_DIR=%PROJECT_ROOT%\.venv"
+set "VENV_PYTHON=%VENV_DIR%\Scripts\python.exe"
+
+if exist "%VENV_PYTHON%" goto VENV_READY
+
+echo Criando o ambiente virtual .venv...
+python -m venv "%VENV_DIR%"
+if errorlevel 1 goto VENV_CREATE_ERROR
+
+:VENV_READY
+if exist "%VENV_PYTHON%" (
+    echo Ambiente virtual localizado em:
+    echo %VENV_DIR%
+) else (
+    goto VENV_CREATE_ERROR
+)
+echo.
+
+call "%VENV_DIR%\Scripts\activate.bat"
+if errorlevel 1 goto VENV_ACTIVATE_ERROR
+
+echo Atualizando o pip...
+"%VENV_PYTHON%" -m pip install --upgrade pip
+if errorlevel 1 goto PIP_UPDATE_ERROR
+
+echo.
+echo Instalando o projeto e suas dependencias...
+"%VENV_PYTHON%" -m pip install -e "%PROJECT_ROOT%"
+if errorlevel 1 goto PROJECT_INSTALL_ERROR
+
+echo.
+echo Configurando a variavel TAXLINK_MYSQL_PASSWORD...
+set "TAXLINK_MYSQL_PASSWORD="
+set /P "TAXLINK_MYSQL_PASSWORD=Digite a senha do MySQL: "
+if not defined TAXLINK_MYSQL_PASSWORD goto ENVIRONMENT_VARIABLE_ERROR
+setx TAXLINK_MYSQL_PASSWORD "%TAXLINK_MYSQL_PASSWORD%" >nul
+if errorlevel 1 goto ENVIRONMENT_VARIABLE_ERROR
+
+set "EXAMPLE_CONFIG=%PROJECT_ROOT%\config.example.toml"
+set "DEV_CONFIG=%PROJECT_ROOT%\config.toml"
+set "DIST_DIR=%PROJECT_ROOT%\dist"
+set "DATA_DIR=%PROJECT_ROOT%\data"
+set "LOGS_DIR=%PROJECT_ROOT%\logs"
+
+if not exist "%EXAMPLE_CONFIG%" goto CONFIG_EXAMPLE_NOT_FOUND
+
+if not exist "%DIST_DIR%\" mkdir "%DIST_DIR%"
+if errorlevel 1 goto DIRECTORY_CREATE_ERROR
+if not exist "%DATA_DIR%\" mkdir "%DATA_DIR%"
+if errorlevel 1 goto DIRECTORY_CREATE_ERROR
+if not exist "%LOGS_DIR%\" mkdir "%LOGS_DIR%"
+if errorlevel 1 goto DIRECTORY_CREATE_ERROR
+
+if exist "%DEV_CONFIG%" goto DEV_CONFIG_READY
+copy /Y "%EXAMPLE_CONFIG%" "%DEV_CONFIG%" >nul
+if errorlevel 1 goto CONFIG_COPY_ERROR
+
+:DEV_CONFIG_READY
+cd /D "%PROJECT_ROOT%"
+
+echo.
+echo ========================================
+echo Ambiente de desenvolvimento pronto.
+echo ========================================
+echo Projeto: %PROJECT_ROOT%
+echo Python:  %VENV_PYTHON%
+echo Config:  %DEV_CONFIG%
+echo.
+echo A variavel TAXLINK_MYSQL_PASSWORD foi configurada para o usuario
+echo e para esta sessao.
+echo Esta janela CMD permanecera aberta com o ambiente virtual ativado.
+echo.
+exit /b 0
+
+:PYTHON_NOT_FOUND
+echo ERRO: Python nao encontrado no PATH.
+echo Instale o Python ou adicione-o ao PATH e execute novamente.
+goto SETUP_ERROR
+
+:VENV_CREATE_ERROR
+echo ERRO: Falha ao criar o ambiente virtual .venv.
+goto SETUP_ERROR
+
+:VENV_ACTIVATE_ERROR
+echo ERRO: Falha ao ativar o ambiente virtual .venv.
+goto SETUP_ERROR
+
+:PIP_UPDATE_ERROR
+echo ERRO: Falha ao atualizar o pip.
+goto SETUP_ERROR
+
+:PROJECT_INSTALL_ERROR
+echo ERRO: Falha ao instalar o projeto no ambiente virtual.
+goto SETUP_ERROR
+
+:ENVIRONMENT_VARIABLE_ERROR
+echo ERRO: Falha ao configurar a variavel TAXLINK_MYSQL_PASSWORD.
+goto SETUP_ERROR
+
+:CONFIG_EXAMPLE_NOT_FOUND
+echo ERRO: Arquivo nao encontrado:
+echo %EXAMPLE_CONFIG%
+goto SETUP_ERROR
+
+:DIRECTORY_CREATE_ERROR
+echo ERRO: Falha ao criar os diretorios do projeto.
+goto SETUP_ERROR
+
+:CONFIG_COPY_ERROR
+echo ERRO: Falha ao copiar os arquivos de configuracao.
+goto SETUP_ERROR
+
+:SETUP_ERROR
+echo.
+echo Corrija o problema indicado e execute Iniciar_AmbienteDev.bat novamente.
+echo Esta janela permanecera aberta para que voce possa consultar o erro.
+echo.
+exit /b 1

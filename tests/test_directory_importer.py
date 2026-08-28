@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from taxlink_nfse.config import UnitConfig
@@ -15,23 +16,35 @@ from tests.helpers import CANCELLATION_XML, NFSE_XML, write_config
 class DirectoryImporterTests(unittest.TestCase):
     """Valida notas, eventos, idempotência e indisponibilidade da pasta."""
 
+    def test_ignores_unit_disabled_only_for_xml(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = write_config(Path(temp_dir))
+            repository = SqliteRepository(config.pipeline.database_path)
+            importer = XmlDirectoryImporter(
+                config.xml_router,
+                (replace(config.units[0], xml_enabled=False, pdf_enabled=True),),
+                repository,
+            )
+
+            self.assertEqual(importer.units, ())
+
     def test_scans_xmls_and_updates_note_with_event(self) -> None:
         """Nota seguida de evento deve resultar em uma linha cancelada."""
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = write_config(root)
-            config.pipeline.xml_directory.mkdir()
-            (config.pipeline.xml_directory / "01-nota.XML").write_bytes(NFSE_XML)
-            # Evento sem tomador vai em subpasta com o code da unidade para
+            config.xml_router.source_directory.mkdir()
+            (config.xml_router.source_directory / "01-nota.XML").write_bytes(NFSE_XML)
+            # Evento sem tomador vai em subpasta com o CNPJ da unidade para
             # que _resolve_unit o identifique pelo caminho.
-            event_dir = config.pipeline.xml_directory / "u1"
+            event_dir = config.xml_router.source_directory / "05029600000368"
             event_dir.mkdir()
             (event_dir / "02-evento.xml").write_bytes(
                 CANCELLATION_XML
             )
             repository = SqliteRepository(config.pipeline.database_path)
             repository.initialize()
-            importer = XmlDirectoryImporter(config.pipeline, config.units, repository)
+            importer = XmlDirectoryImporter(config.xml_router, config.units, repository)
 
             first = importer.import_all()
             second = importer.import_all()
@@ -50,7 +63,7 @@ class DirectoryImporterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = write_config(root)
-            xml_directory = config.pipeline.xml_directory / "05029600000368"
+            xml_directory = config.xml_router.source_directory / "05029600000368"
             xml_directory.mkdir(parents=True)
             xml_path = xml_directory / "nota.xml"
             xml_path.write_bytes(NFSE_XML)
@@ -58,7 +71,7 @@ class DirectoryImporterTests(unittest.TestCase):
             repository.initialize()
 
             first = XmlDirectoryImporter(
-                config.pipeline, config.units, repository
+                config.xml_router, config.units, repository
             ).import_all()
 
             class ParserMustNotRun:
@@ -66,7 +79,7 @@ class DirectoryImporterTests(unittest.TestCase):
                     raise AssertionError("XML ja processado foi aberto novamente")
 
             second = XmlDirectoryImporter(
-                config.pipeline,
+                config.xml_router,
                 config.units,
                 repository,
                 parser=ParserMustNotRun(),
@@ -86,7 +99,7 @@ class DirectoryImporterTests(unittest.TestCase):
                     ns=(previous_stat.st_atime_ns, previous_stat.st_mtime_ns + 1_000_000_000),
                 )
             third = XmlDirectoryImporter(
-                config.pipeline, config.units, repository
+                config.xml_router, config.units, repository
             ).import_all()
 
             self.assertEqual(first.inserted, 1)
@@ -104,7 +117,7 @@ class DirectoryImporterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = write_config(root)
-            xml_directory = config.pipeline.xml_directory / "05029600000368"
+            xml_directory = config.xml_router.source_directory / "05029600000368"
             xml_directory.mkdir(parents=True)
             (xml_directory / "invalido.xml").write_text(
                 "isto nao e um XML", encoding="utf-8"
@@ -112,7 +125,7 @@ class DirectoryImporterTests(unittest.TestCase):
             repository = SqliteRepository(config.pipeline.database_path)
             repository.initialize()
             importer = XmlDirectoryImporter(
-                config.pipeline, config.units, repository
+                config.xml_router, config.units, repository
             )
 
             first = importer.import_all()
@@ -129,7 +142,7 @@ class DirectoryImporterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = write_config(root, start_year=2024)
-            unit_directory = config.pipeline.xml_directory / "05029600000368"
+            unit_directory = config.xml_router.source_directory / "05029600000368"
             for year in ("2024", "2025"):
                 old_directory = unit_directory / year / "Agosto"
                 old_directory.mkdir(parents=True)
@@ -142,10 +155,10 @@ class DirectoryImporterTests(unittest.TestCase):
                 recent_directory.mkdir(parents=True)
                 (recent_directory / "nota.xml").write_bytes(NFSE_XML)
             second_unit = UnitConfig(
-                code="u2",
                 tax_id="00000000000191",
                 name="Segunda Unidade",
-                enabled=True,
+                xml_enabled=True,
+                pdf_enabled=False,
                 start_year=2024,
             )
             second_unit_xml = NFSE_XML.replace(
@@ -155,7 +168,7 @@ class DirectoryImporterTests(unittest.TestCase):
             # 2025, ambos devem ser lidos mesmo existindo 2026/2027 na primeira.
             for year in ("2024", "2025"):
                 recent_directory = (
-                    config.pipeline.xml_directory
+                    config.xml_router.source_directory
                     / second_unit.tax_id
                     / year
                     / "Agosto"
@@ -166,7 +179,7 @@ class DirectoryImporterTests(unittest.TestCase):
             repository.initialize()
 
             result = XmlDirectoryImporter(
-                config.pipeline, config.units + (second_unit,), repository
+                config.xml_router, config.units + (second_unit,), repository
             ).import_all()
 
             self.assertEqual(result.scanned, 4)
@@ -187,18 +200,18 @@ class DirectoryImporterTests(unittest.TestCase):
             root = Path(temp_dir)
             config = write_config(root)
             valid_directory = (
-                config.pipeline.xml_directory / "05029600000368" / "2026"
+                config.xml_router.source_directory / "05029600000368" / "2026"
             )
             valid_directory.mkdir(parents=True)
             (valid_directory / "nota.xml").write_bytes(NFSE_XML)
             unit_without_year = UnitConfig(
-                code="sem-ano",
                 tax_id="00000000000191",
                 name="Unidade sem ano",
-                enabled=True,
+                xml_enabled=True,
+                pdf_enabled=False,
             )
             ignored_directory = (
-                config.pipeline.xml_directory
+                config.xml_router.source_directory
                 / unit_without_year.tax_id
                 / "2026"
             )
@@ -210,7 +223,7 @@ class DirectoryImporterTests(unittest.TestCase):
             repository.initialize()
 
             result = XmlDirectoryImporter(
-                config.pipeline,
+                config.xml_router,
                 config.units + (unit_without_year,),
                 repository,
             ).import_all()
@@ -227,7 +240,7 @@ class DirectoryImporterTests(unittest.TestCase):
             repository.initialize()
 
             result = XmlDirectoryImporter(
-                config.pipeline, config.units, repository
+                config.xml_router, config.units, repository
             ).import_all()
 
             self.assertFalse(result.directory_available)
@@ -240,7 +253,7 @@ class DirectoryImporterTests(unittest.TestCase):
             root = Path(temp_dir)
             config = write_config(root)
             event_directory = (
-                config.pipeline.xml_directory
+                config.xml_router.source_directory
                 / "05029600000368"
                 / "2026"
                 / "08"
@@ -249,17 +262,17 @@ class DirectoryImporterTests(unittest.TestCase):
             (event_directory / "evento.xml").write_bytes(CANCELLATION_XML)
             units = config.units + (
                 UnitConfig(
-                    code="outra",
                     tax_id="00000000000191",
                     name="Outra Unidade",
-                    enabled=True,
+                    xml_enabled=True,
+                    pdf_enabled=False,
                 ),
             )
             repository = SqliteRepository(config.pipeline.database_path)
             repository.initialize()
 
             result = XmlDirectoryImporter(
-                config.pipeline, units, repository
+                config.xml_router, units, repository
             ).import_all()
 
             self.assertEqual(result.inserted, 1)
@@ -276,7 +289,7 @@ class DirectoryImporterTests(unittest.TestCase):
             root = Path(temp_dir)
             config = write_config(root)
             unknown_directory = (
-                config.pipeline.xml_directory
+                config.xml_router.source_directory
                 / "05029600000449"
                 / "2026"
                 / "Agosto"
@@ -291,7 +304,7 @@ class DirectoryImporterTests(unittest.TestCase):
             repository.initialize()
 
             result = XmlDirectoryImporter(
-                config.pipeline, config.units, repository
+                config.xml_router, config.units, repository
             ).import_all()
 
             self.assertEqual(result.scanned, 0)
@@ -304,21 +317,42 @@ class DirectoryImporterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = write_config(root)
-            config.pipeline.xml_directory.mkdir()
+            config.xml_router.source_directory.mkdir()
             # XML com CNPJ diferente do configurado (99999999999999 vs 05029600000368)
             wrong_cnpj_xml = NFSE_XML.replace(
                 b"05029600000368", b"99999999999999"
             )
-            (config.pipeline.xml_directory / "nota.xml").write_bytes(wrong_cnpj_xml)
+            (config.xml_router.source_directory / "nota.xml").write_bytes(wrong_cnpj_xml)
             repository = SqliteRepository(config.pipeline.database_path)
             repository.initialize()
 
             result = XmlDirectoryImporter(
-                config.pipeline, config.units, repository
+                config.xml_router, config.units, repository
             ).import_all()
 
             self.assertEqual(result.failed, 1)
             self.assertEqual(result.inserted, 0)
+
+    def test_disabled_xml_router_does_not_access_the_source_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = write_config(
+                Path(temp_dir),
+                xml_enabled=False,
+                pdf_enabled=True,
+                unit_xml_enabled=True,
+                unit_pdf_enabled=False,
+            )
+            repository = SqliteRepository(config.pipeline.database_path)
+            repository.initialize()
+
+            result = XmlDirectoryImporter(
+                config.xml_router, config.units, repository
+            ).import_all()
+
+            self.assertFalse(result.enabled)
+            self.assertTrue(result.directory_available)
+            self.assertEqual(result.scanned, 0)
+            self.assertEqual(result.failed, 0)
 
 
 if __name__ == "__main__":

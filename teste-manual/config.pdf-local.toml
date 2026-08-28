@@ -1,22 +1,18 @@
 [pipeline]
 database_path = "data/pdf-local.sqlite3"
 log_path = "logs/pdf-local.log"
-xml_directory = "xml"
 scan_interval_seconds = 60
 daily_run_time = "02:00"
+
+[xml_router]
+enabled = false
+source_directory = "xml"
 recursive = true
 
 [pdf_router]
 enabled = true
 source_directory = "pdf"
-destination_root = "destinos/AGIR"
-default_destination_profile = "agir"
 recursive = true
-
-[[pdf_router.destinations]]
-code = "workcenter"
-root = "destinos/WorkCenter"
-layout = "workcenter"
 
 [mysql]
 enabled = false
@@ -30,20 +26,17 @@ connect_timeout_seconds = 15
 batch_size = 100
 
 [[units]]
-code = "hugol_teste_pdf"
 tax_id = "05.029.600/0003-68"
 name = "HUGOL"
-enabled = true
+xml_enabled = false
+pdf_enabled = true
 start_year = 2026
-pdf_source_aliases = ["HUGOL"]
-pdf_destination_folder = "AGIR 03 - HUGOL 05.029.600 0003-68 - 333"
+pdf_destination_path = "destinos/AGIR/YYYY/Empresas/AGIR 03 - HUGOL 05.029.600 0003-68 - 333/MM/02.01. SERVICOS CONTRATADOS"
 
 [[units]]
-code = "funev_ubs_1_teste_pdf"
 tax_id = "07.776.237/0011-80"
 name = "FUNEV UBS I"
-enabled = true
+xml_enabled = false
+pdf_enabled = true
 start_year = 2026
-pdf_source_aliases = ["FUNEV UBS I"]
-pdf_destination_profile = "workcenter"
-pdf_destination_folder = "FUNEV UBS I - 130"
+pdf_destination_path = "destinos/WorkCenter/YYYY/Fis-Contábil/Empresas/FUNEV UBS I - 130/MM/02.01. SERVICOS CONTRATADOS"

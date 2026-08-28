@@ -1,49 +1,34 @@
 [pipeline]
 database_path = "data/pdf-local.sqlite3"
 log_path = "logs/pdf-local.log"
-xml_directory = "xml"
 scan_interval_seconds = 60
 daily_run_time = "02:00"
+
+[xml_router]
+enabled = true
+source_directory = "C:/SAAM/XML/XML NFSE"
 recursive = true
 
 [pdf_router]
 enabled = true
-source_directory = "pdf"
-destination_root = "destinos/AGIR"
-default_destination_profile = "agir"
+source_directory = "C:/SAAM/PDF"
 recursive = true
 
-[[pdf_router.destinations]]
-code = "workcenter"
-root = "destinos/WorkCenter"
-layout = "workcenter"
-
 [mysql]
-enabled = false
+enabled = true
 host = "127.0.0.1"
 port = 3306
-database = "work7078_cont_app"
-username = "taxlink"
+database = "banco_cont_app"
+username = "gpuser"
 password_env = "TAXLINK_MYSQL_PASSWORD"
 table = "nf_importada"
 connect_timeout_seconds = 15
 batch_size = 100
 
 [[units]]
-code = "hugol_teste_pdf"
-tax_id = "05.029.600/0003-68"
-name = "HUGOL"
-enabled = true
+xml_enabled = false
+pdf_enabled = false
+tax_id = "00.000.000/0000-00"
+name = "NOME EMPRESA X"
 start_year = 2026
-pdf_source_aliases = ["HUGOL"]
-pdf_destination_folder = "AGIR 03 - HUGOL 05.029.600 0003-68 - 333"
-
-[[units]]
-code = "funev_ubs_1_teste_pdf"
-tax_id = "07.776.237/0011-80"
-name = "FUNEV UBS I"
-enabled = true
-start_year = 2026
-pdf_source_aliases = ["FUNEV UBS I"]
-pdf_destination_profile = "workcenter"
-pdf_destination_folder = "FUNEV UBS I - 130"
+pdf_destination_path = "destinos/PASTA UNIDADE/YYYY/Empresas/[XXX 03 - XXXX XXXXXX - 333]/MM/02.01. SERVICOS CONTRATADOS"

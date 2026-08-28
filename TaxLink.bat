@@ -30,6 +30,6 @@ echo.
 
 rem -NoExit mantem a janela do PowerShell aberta depois que o TxLink for parado,
 rem permitindo que o operador leia a ultima mensagem exibida.
-powershell.exe -NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -Command "& '%TAXLINK_EXE%' --config '%TAXLINK_CONFIG%' run"
+powershell.exe -NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -Command "& '%TAXLINK_EXE%' --config '%TAXLINK_CONFIG%' run-daily"
 
 endlocal
